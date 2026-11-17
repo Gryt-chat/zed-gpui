@@ -61,6 +61,8 @@ pub(crate) struct DirectXRenderer {
     shared_textures: std::collections::HashMap<isize, ID3D11Texture2D>,
     underlays: std::collections::HashMap<u64, (IDCompositionVisual, [f32; 6])>,
     composition_dirty: bool,
+    /// Underlays the current frame drew; the rest come out of the tree when it ends.
+    underlays_seen: std::collections::HashSet<u64>,
 
     width: u32,
     height: u32,
@@ -212,6 +214,7 @@ impl DirectXRenderer {
             shared_textures: Default::default(),
             underlays: Default::default(),
             composition_dirty: false,
+            underlays_seen: Default::default(),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -377,6 +380,7 @@ impl DirectXRenderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
+        self.underlays_seen.clear();
         self.pre_draw(&match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
@@ -427,7 +431,20 @@ impl DirectXRenderer {
                 )
             })?;
         }
+        self.drop_unseen_underlays();
         Ok(())
+    }
+
+    /// An underlay whose element wasn't drawn this frame would otherwise stay on screen where it last was.
+    fn drop_unseen_underlays(&mut self) {
+        let Some(comp) = &self.direct_composition else { return };
+        let gone: Vec<u64> = self.underlays.keys().filter(|id| !self.underlays_seen.contains(id)).copied().collect();
+        for id in gone {
+            if let Some((visual, _)) = self.underlays.remove(&id) {
+                unsafe { comp.comp_root.RemoveVisual(&visual) }.log_err();
+                self.composition_dirty = true;
+            }
+        }
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -877,6 +894,7 @@ impl DirectXRenderer {
                     };
                 }
                 SurfaceSource::Underlay(id) => {
+                    self.underlays_seen.insert(*id);
                     let context1: ID3D11DeviceContext1 = devices.device_context.cast()?;
                     let view = resources.render_target_view.as_ref().context("render target view missing")?;
                     let hole = RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 };
