@@ -1,4 +1,4 @@
-// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay).
+// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
 use std::{
     slice,
     sync::{Arc, OnceLock},
@@ -104,6 +104,8 @@ struct DirectXResources {
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
+    /// The quad shader with an erasing blend, for an underlay's rounded hole.
+    hole_pipeline: PipelineState<Quad>,
     path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
@@ -895,10 +897,25 @@ impl DirectXRenderer {
                 }
                 SurfaceSource::Underlay(id) => {
                     self.underlays_seen.insert(*id);
-                    let context1: ID3D11DeviceContext1 = devices.device_context.cast()?;
-                    let view = resources.render_target_view.as_ref().context("render target view missing")?;
-                    let hole = RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 };
-                    unsafe { context1.ClearView(view, &[0.0; 4], Some(&[hole])) };
+                    let r = surface.corner_radii;
+                    if r.top_left.0 > 0.0 || r.top_right.0 > 0.0 || r.bottom_left.0 > 0.0 || r.bottom_right.0 > 0.0 {
+                        // The quad shader's own rounded, anti-aliased shape, erasing what's under it.
+                        let hole = Quad {
+                            bounds: surface.bounds,
+                            content_mask: surface.content_mask.clone(),
+                            background: gpui::black().into(),
+                            corner_radii: r,
+                            ..Default::default()
+                        };
+                        let params = self.globals.batch_params_buffer.as_ref().context("batch params buffer missing")?;
+                        self.pipelines.hole_pipeline.update_buffer(&devices.device, &devices.device_context, slice::from_ref(&hole))?;
+                        self.pipelines.hole_pipeline.draw_range(&devices.device_context, params, 0, 1)?;
+                    } else {
+                        let context1: ID3D11DeviceContext1 = devices.device_context.cast()?;
+                        let view = resources.render_target_view.as_ref().context("render target view missing")?;
+                        let hole = RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 };
+                        unsafe { context1.ClearView(view, &[0.0; 4], Some(&[hole])) };
+                    }
                     let Some(comp) = &self.direct_composition else { continue };
                     let place = [
                         surface.bounds.origin.x.0,
@@ -1075,6 +1092,7 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
+        let hole_pipeline = PipelineState::new(device, "hole_pipeline", ShaderModule::Quad, 1, create_blend_state_for_erase(device)?)?;
         let path_rasterization_pipeline = PipelineState::new(
             device,
             "path_rasterization_pipeline",
@@ -1121,6 +1139,7 @@ impl DirectXRenderPipelines {
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
+            hole_pipeline,
             path_rasterization_pipeline,
             path_sprite_pipeline,
             underline_pipeline,
@@ -1611,6 +1630,24 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
     };
     unsafe { device_context.RSSetState(&rasterizer_state) };
     Ok(())
+}
+
+/// Keeps what's drawn by (1 - coverage) and adds nothing, so a quad leaves a transparent hole of its own shape.
+fn create_blend_state_for_erase(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
