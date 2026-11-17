@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay).
 use crate::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     ObjectFit, Pixels, Style, StyleRefinement, Styled, Window,
