@@ -5421,12 +5421,14 @@ impl Window {
             image_buffer: Some(image_buffer),
             #[cfg(target_os = "macos")]
             underlay: None,
+            #[cfg(target_os = "macos")]
+            corner_radii: Default::default(),
         });
     }
 
     /// Cut a hole for the macOS layer registered under `id`, which the window places under its own here.
     #[cfg(target_os = "macos")]
-    pub fn paint_underlay(&mut self, bounds: Bounds<Pixels>, id: u64) {
+    pub fn paint_underlay(&mut self, bounds: Bounds<Pixels>, id: u64, corner_radii: Corners<Pixels>) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -5439,6 +5441,7 @@ impl Window {
             content_mask,
             image_buffer: None,
             underlay: Some(id),
+            corner_radii: corner_radii.scale(self.scale_factor()),
         });
     }
 
