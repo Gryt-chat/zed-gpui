@@ -776,7 +776,7 @@ pub struct PaintSurface {
     #[cfg(target_os = "macos")]
     pub underlay: Option<u64>,
     /// The underlay hole's rounded corners.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub corner_radii: crate::Corners<ScaledPixels>,
     #[cfg(target_os = "windows")]
     pub source: crate::SurfaceSource,

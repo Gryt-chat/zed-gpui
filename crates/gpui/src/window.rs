@@ -5447,7 +5447,7 @@ impl Window {
 
     /// Paint a Windows surface: a shared texture to copy in, or an underlay to cut a hole for.
     #[cfg(target_os = "windows")]
-    pub fn paint_windows_surface(&mut self, bounds: Bounds<Pixels>, source: crate::SurfaceSource) {
+    pub fn paint_windows_surface(&mut self, bounds: Bounds<Pixels>, source: crate::SurfaceSource, corner_radii: Corners<Pixels>) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -5459,6 +5459,7 @@ impl Window {
             bounds,
             content_mask,
             source,
+            corner_radii: corner_radii.scale(self.scale_factor()),
         });
     }
 
