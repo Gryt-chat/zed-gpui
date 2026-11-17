@@ -1,4 +1,4 @@
-// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay).
+// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 use crate::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     ObjectFit, Pixels, Style, StyleRefinement, Styled, Window,
@@ -18,8 +18,9 @@ pub enum SurfaceSource {
     /// A shared D3D11 texture, by its NT handle, copied into the frame where the element is.
     #[cfg(target_os = "windows")]
     SharedTexture(isize),
-    /// A DirectComposition layer registered under this id, shown under the window through a hole cut here.
-    #[cfg(target_os = "windows")]
+    /// A layer registered under this id (DirectComposition on Windows, Core Animation on macOS),
+    /// shown under the window through a hole cut here.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Underlay(u64),
 }
 
@@ -120,6 +121,8 @@ impl Element for Surface {
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
             }
+            #[cfg(target_os = "macos")]
+            SurfaceSource::Underlay(id) => window.paint_underlay(bounds, *id),
             #[cfg(target_os = "windows")]
             source => window.paint_windows_surface(bounds, source.clone()),
             #[allow(unreachable_patterns)]

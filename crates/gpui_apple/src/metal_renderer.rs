@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026 for video: macOS underlays.
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -143,6 +144,9 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlay_hole_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Each underlay drawn in the last frame: its id, its bounds and its clip, in device pixels.
+    pub underlay_placements: Vec<(u64, Bounds<ScaledPixels>, Bounds<ScaledPixels>)>,
     unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
@@ -394,6 +398,8 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
         )?;
 
+        let underlay_hole_pipeline_state = build_underlay_hole_pipeline_state(&device, &library)?;
+
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
         #[expect(
@@ -431,6 +437,8 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            underlay_hole_pipeline_state,
+            underlay_placements: Vec::new(),
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -592,6 +600,7 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.underlay_placements.clear();
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -635,6 +644,11 @@ impl MetalRenderer {
                 return;
             }
         };
+        // A hole only shows what's under it if the layer isn't opaque.
+        let opaque = self.opaque && self.underlay_placements.is_empty();
+        if layer.isOpaque() != opaque {
+            layer.setOpaque(opaque);
+        }
 
         if self.presents_with_transaction {
             command_buffer.commit();
@@ -1402,7 +1416,32 @@ impl MetalRenderer {
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            let Some(image_buffer) = &surface.image_buffer else {
+                #[cfg(target_os = "macos")]
+                if let Some(id) = surface.underlay {
+                    command_encoder.setRenderPipelineState(&self.underlay_hole_pipeline_state);
+                    let texture_size = size(DevicePixels(1), DevicePixels(1));
+                    // SAFETY: the vertex shader reads a texture size for every surface; six unit vertices
+                    // then draw one instance within the uploaded scene's surface range.
+                    unsafe {
+                        command_encoder.setVertexBytes_length_atIndex(
+                            ptr::NonNull::from(&texture_size).cast(),
+                            mem::size_of_val(&texture_size),
+                            SurfaceInputIndex::TextureSize as usize,
+                        );
+                        command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            6,
+                            1,
+                            first_surface + index,
+                        );
+                    }
+                    command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+                    self.underlay_placements.push((id, surface.bounds, surface.content_mask.bounds));
+                }
+                continue;
+            };
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1583,6 +1622,30 @@ fn build_pipeline_state(
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .with_context(|| format!("creating {label} render pipeline"))
+}
+
+/// The surface quad, written straight over what's under it: an underlay's hole, transparent.
+fn build_underlay_hole_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str("surface_vertex"))
+        .context("locating vertex function surface_vertex")?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str("underlay_hole_fragment"))
+        .context("locating fragment function underlay_hole_fragment")?;
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str("underlay_hole")));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    color_attachment.setBlendingEnabled(false);
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .context("creating underlay_hole render pipeline")
 }
 
 fn build_path_sprite_pipeline_state(
@@ -2087,7 +2150,9 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
-            image_buffer: image_buffer.clone(),
+            image_buffer: Some(image_buffer.clone()),
+            #[cfg(target_os = "macos")]
+            underlay: None,
         });
         drop(image_buffer);
         scene.finish();

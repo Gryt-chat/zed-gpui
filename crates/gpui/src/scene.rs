@@ -1,4 +1,4 @@
-// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay).
+// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
@@ -771,7 +771,10 @@ pub struct PaintSurface {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    pub image_buffer: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
+    /// A layer registered under this id, placed under GPUI's own through a hole cut here.
+    #[cfg(target_os = "macos")]
+    pub underlay: Option<u64>,
     #[cfg(target_os = "windows")]
     pub source: crate::SurfaceSource,
 }
