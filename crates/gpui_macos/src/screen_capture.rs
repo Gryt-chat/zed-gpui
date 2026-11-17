@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: shareable() and capture(), a display or window capture at a chosen size, rate and pixel format.
 use anyhow::{Result, anyhow};
 use block2::RcBlock;
 use collections::HashMap;
@@ -288,4 +289,162 @@ impl StreamOutput {
         let this = Self::alloc().set_ivars(StreamOutputIvars { frame_callback });
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// What `capture_display` asks ScreenCaptureKit for, where GPUI's own `stream` takes the defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureSettings {
+    /// Output size in pixels; the display is scaled to fit.
+    pub width: u32,
+    pub height: u32,
+    /// Frames a second at most.
+    pub fps: u32,
+    /// A `CVPixelBuffer` pixel format, such as `'420v'` for an encoder.
+    pub pixel_format: u32,
+    pub shows_cursor: bool,
+}
+
+/// A display (by `CGDirectDisplayID`) or a window (by `CGWindowID`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CaptureTarget {
+    Display(u32),
+    Window(u32),
+}
+
+/// Something a share can show: every display, and each titled window on screen that isn't ours.
+#[derive(Clone, Debug)]
+pub struct Shareable {
+    pub target: CaptureTarget,
+    /// A window's title, or a display's name.
+    pub title: String,
+    /// The app that owns a window; empty for a display.
+    pub app: String,
+    /// In pixels for a display, in points for a window; for the shape.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What can be shared right now. Answers on ScreenCaptureKit's queue.
+pub fn shareable() -> oneshot::Receiver<Result<Vec<Shareable>>> {
+    let (tx, rx) = oneshot::channel();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    let ours = std::process::id() as i32;
+    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        let Some(tx) = tx.borrow_mut().take() else { return };
+        // SAFETY: ScreenCaptureKit hands either content or an error; both are only read here.
+        let result = unsafe {
+            match (content.as_ref(), error.as_ref()) {
+                (_, Some(error)) => Err(anyhow!("screen capture: {}", error.localizedDescription())),
+                (None, None) => Err(anyhow!("screen capture: no content")),
+                (Some(content), None) => {
+                    let mut items = Vec::new();
+                    for (index, display) in content.displays().into_iter().enumerate() {
+                        let id = display.displayID();
+                        let mode = CGDisplayCopyDisplayMode(id);
+                        let (width, height) = (CGDisplayMode::pixel_width(mode.as_deref()), CGDisplayMode::pixel_height(mode.as_deref()));
+                        items.push(Shareable { target: CaptureTarget::Display(id), title: format!("Screen {}", index + 1), app: String::new(), width: width as u32, height: height as u32 });
+                    }
+                    for window in content.windows() {
+                        let app = window.owningApplication();
+                        if window.windowLayer() != 0 || !window.isOnScreen() || app.as_ref().is_some_and(|a| a.processID() == ours) {
+                            continue;
+                        }
+                        let title = window.title().map(|t| t.to_string()).unwrap_or_default();
+                        let frame = window.frame();
+                        if title.is_empty() || frame.size.width < 64.0 || frame.size.height < 64.0 {
+                            continue;
+                        }
+                        let app = app.map(|a| a.applicationName().to_string()).unwrap_or_default();
+                        items.push(Shareable { target: CaptureTarget::Window(window.windowID()), title, app, width: frame.size.width as u32, height: frame.size.height as u32 });
+                    }
+                    Ok(items)
+                }
+            }
+        };
+        _ = tx.send(result);
+    });
+    // SAFETY: as in get_sources.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, true, &handler);
+    }
+    rx
+}
+
+/// Captures `target` with `settings`, calling `frame` on ScreenCaptureKit's queue for each new
+/// frame. Dropping the stream stops it.
+pub fn capture(
+    target: CaptureTarget,
+    settings: CaptureSettings,
+    frame: Box<dyn Fn(ScreenCaptureFrame) + Send>,
+) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>> {
+    let (tx, rx) = oneshot::channel();
+    let state = Rc::new(RefCell::new(Some((tx, frame))));
+    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        let Some((tx, frame)) = state.borrow_mut().take() else { return };
+        // SAFETY: ScreenCaptureKit hands either content or an error; both are read here only.
+        let content = match unsafe { (content.as_ref(), error.as_ref()) } {
+            (_, Some(error)) => {
+                _ = tx.send(Err(anyhow!("screen capture: {}", error.localizedDescription())));
+                return;
+            }
+            (Some(content), None) => content,
+            (None, None) => {
+                _ = tx.send(Err(anyhow!("screen capture: no content")));
+                return;
+            }
+        };
+        // SAFETY: as in get_sources; the filter is made from what this content lists.
+        let filter = unsafe {
+            match target {
+                CaptureTarget::Display(id) => content.displays().into_iter().find(|d| d.displayID() == id).map(|display| {
+                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::<SCWindow>::new())
+                }),
+                CaptureTarget::Window(id) => content.windows().into_iter().find(|w| w.windowID() == id).map(|window| {
+                    SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+                }),
+            }
+        };
+        let Some(filter) = filter else {
+            _ = tx.send(Err(anyhow!("screen capture: {target:?} is gone")));
+            return;
+        };
+        // SAFETY: ScreenCaptureKit setup on objects made here, as `stream` does.
+        unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setScalesToFit(true);
+            configuration.setWidth(settings.width as usize);
+            configuration.setHeight(settings.height as usize);
+            configuration.setPixelFormat(settings.pixel_format);
+            configuration.setShowsCursor(settings.shows_cursor);
+            configuration.setQueueDepth(3);
+            configuration.setMinimumFrameInterval(objc2_core_media::CMTime {
+                value: 1,
+                timescale: settings.fps.max(1) as i32,
+                flags: objc2_core_media::CMTimeFlags::Valid,
+                epoch: 0,
+            });
+            let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &configuration, None);
+            let output = StreamOutput::new(frame);
+            if let Err(error) = stream.addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), SCStreamOutputType::Screen, None) {
+                _ = tx.send(Err(anyhow!("screen capture output: {}", error.localizedDescription())));
+                return;
+            }
+            let id = match target { CaptureTarget::Display(id) | CaptureTarget::Window(id) => id as u64 };
+            let meta = SourceMetadata { id, label: None, is_main: None, resolution: size(DevicePixels(settings.width as i32), DevicePixels(settings.height as i32)) };
+            let started = Rc::new(RefCell::new(Some((tx, stream.clone(), output))));
+            let on_start = RcBlock::new(move |error: *mut NSError| {
+                let Some((tx, stream, output)) = started.borrow_mut().take() else { return };
+                _ = tx.send(match error.as_ref() {
+                    Some(error) => Err(anyhow!("screen capture start: {}", error.localizedDescription())),
+                    None => Ok(Box::new(MacScreenCaptureStream { meta: meta.clone(), sc_stream: stream, sc_stream_output: output }) as Box<dyn ScreenCaptureStream>),
+                });
+            });
+            stream.startCaptureWithCompletionHandler(Some(&on_start));
+        }
+    });
+    // SAFETY: as in get_sources.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(true, true, &handler);
+    }
+    rx
 }

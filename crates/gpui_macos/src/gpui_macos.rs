@@ -14,6 +14,8 @@ mod system_notifications;
 
 #[cfg(feature = "screen-capture")]
 mod screen_capture;
+#[cfg(feature = "screen-capture")]
+pub use screen_capture::{CaptureSettings, CaptureTarget, Shareable, capture, shareable};
 
 use gpui_apple::metal_renderer as renderer;
 
