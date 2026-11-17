@@ -5421,6 +5421,23 @@ impl Window {
         });
     }
 
+    /// Paint a Windows surface: a shared texture to copy in, or an underlay to cut a hole for.
+    #[cfg(target_os = "windows")]
+    pub fn paint_windows_surface(&mut self, bounds: Bounds<Pixels>, source: crate::SurfaceSource) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            source,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

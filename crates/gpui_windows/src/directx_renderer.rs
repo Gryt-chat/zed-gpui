@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND, RECT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -18,6 +18,17 @@ use windows::{
     },
     core::{HSTRING, Interface},
 };
+
+/// Composition content an app hands in for `SurfaceSource::Underlay`, by id, held as raw IUnknown pointers.
+static UNDERLAYS: std::sync::Mutex<Option<std::collections::HashMap<u64, usize>>> = std::sync::Mutex::new(None);
+
+/// Puts `content` (a composition swap chain) under the window wherever a `surface(SurfaceSource::Underlay(id))` is drawn.
+pub fn register_underlay(id: u64, content: windows::core::IUnknown) {
+    let mut map = UNDERLAYS.lock().unwrap();
+    if let Some(old) = map.get_or_insert_with(Default::default).insert(id, content.into_raw() as usize) {
+        drop(unsafe { windows::core::IUnknown::from_raw(old as *mut _) });
+    }
+}
 
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::*;
@@ -45,6 +56,10 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
+    /// Shared textures opened on this device, by handle, and underlay visuals with where they were last put.
+    shared_textures: std::collections::HashMap<isize, ID3D11Texture2D>,
+    underlays: std::collections::HashMap<u64, (IDCompositionVisual, [f32; 6])>,
+    composition_dirty: bool,
 
     width: u32,
     height: u32,
@@ -119,6 +134,8 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    /// Holds GPUI's visual and, below it, any underlays.
+    comp_root: IDCompositionVisual,
 }
 
 impl DirectXRendererDevices {
@@ -191,6 +208,9 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             font_info: Self::get_font_info(),
+            shared_textures: Default::default(),
+            underlays: Default::default(),
+            composition_dirty: false,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -250,6 +270,11 @@ impl DirectXRenderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
+        if std::mem::take(&mut self.composition_dirty) {
+            if let Some(comp) = &self.direct_composition {
+                unsafe { comp.comp_device.Commit() }.log_err();
+            }
+        }
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -814,8 +839,84 @@ impl DirectXRenderer {
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let target = resources.render_target.as_ref().context("render target missing")?;
+        for surface in surfaces {
+            let b = surface.bounds.intersect(&surface.content_mask.bounds);
+            let (x, y) = (b.origin.x.0.max(0.0), b.origin.y.0.max(0.0));
+            let (right, bottom) = (b.origin.x.0 + b.size.width.0, b.origin.y.0 + b.size.height.0);
+            if right <= x || bottom <= y {
+                continue;
+            }
+            match &surface.source {
+                SurfaceSource::SharedTexture(handle) => {
+                    let texture = match self.shared_textures.get(handle) {
+                        Some(t) => t.clone(),
+                        None => {
+                            let device1: ID3D11Device1 = devices.device.cast()?;
+                            let t: ID3D11Texture2D = unsafe { device1.OpenSharedResource1(HANDLE(*handle as *mut _)) }?;
+                            self.shared_textures.insert(*handle, t.clone());
+                            t
+                        }
+                    };
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { texture.GetDesc(&mut desc) };
+                    let (sx, sy) = (x - surface.bounds.origin.x.0, y - surface.bounds.origin.y.0);
+                    let source = D3D11_BOX {
+                        left: sx as u32,
+                        top: sy as u32,
+                        front: 0,
+                        right: ((sx + right - x) as u32).min(desc.Width),
+                        bottom: ((sy + bottom - y) as u32).min(desc.Height),
+                        back: 1,
+                    };
+                    unsafe {
+                        devices.device_context.CopySubresourceRegion(target, 0, x as u32, y as u32, 0, &texture, 0, Some(&source))
+                    };
+                }
+                SurfaceSource::Underlay(id) => {
+                    let context1: ID3D11DeviceContext1 = devices.device_context.cast()?;
+                    let view = resources.render_target_view.as_ref().context("render target view missing")?;
+                    let hole = RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 };
+                    unsafe { context1.ClearView(view, &[0.0; 4], Some(&[hole])) };
+                    let Some(comp) = &self.direct_composition else { continue };
+                    let place = [
+                        surface.bounds.origin.x.0,
+                        surface.bounds.origin.y.0,
+                        x - surface.bounds.origin.x.0,
+                        y - surface.bounds.origin.y.0,
+                        right - surface.bounds.origin.x.0,
+                        bottom - surface.bounds.origin.y.0,
+                    ];
+                    if !self.underlays.contains_key(id) {
+                        let Some(raw) = UNDERLAYS.lock().unwrap().as_ref().and_then(|m| m.get(id).copied()) else { continue };
+                        let raw = raw as *mut core::ffi::c_void;
+                        let content = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }.context("underlay")?;
+                        let visual = unsafe { comp.comp_device.CreateVisual() }?;
+                        unsafe {
+                            visual.SetContent(content)?;
+                            comp.comp_root.AddVisual(&visual, false, &comp.comp_visual)?;
+                        }
+                        self.underlays.insert(*id, (visual, [f32::NAN; 6]));
+                    }
+                    let (visual, placed) = self.underlays.get_mut(id).unwrap();
+                    if *placed != place {
+                        unsafe {
+                            visual.SetOffsetX2(place[0])?;
+                            visual.SetOffsetY2(place[1])?;
+                            let clip = comp.comp_device.CreateRectangleClip()?;
+                            clip.SetLeft2(place[2])?;
+                            clip.SetTop2(place[3])?;
+                            clip.SetRight2(place[4])?;
+                            clip.SetBottom2(place[5])?;
+                            visual.SetClip(&clip)?;
+                        }
+                        *placed = place;
+                        self.composition_dirty = true;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1016,18 +1117,21 @@ impl DirectComposition {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        let comp_root = unsafe { comp_device.CreateVisual() }?;
+        unsafe { comp_root.AddVisual(&comp_visual, false, None) }?;
 
         Ok(Self {
             comp_device,
             comp_target,
             comp_visual,
+            comp_root,
         })
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_target.SetRoot(&self.comp_root)?;
             self.comp_device.Commit()?;
         }
         Ok(())

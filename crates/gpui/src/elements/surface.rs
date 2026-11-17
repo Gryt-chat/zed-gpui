@@ -14,6 +14,12 @@ pub enum SurfaceSource {
     /// A CoreVideo image buffer
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
+    /// A shared D3D11 texture, by its NT handle, copied into the frame where the element is.
+    #[cfg(target_os = "windows")]
+    SharedTexture(isize),
+    /// A DirectComposition layer registered under this id, shown under the window through a hole cut here.
+    #[cfg(target_os = "windows")]
+    Underlay(u64),
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -31,7 +37,7 @@ pub struct Surface {
 }
 
 /// Create a new surface element.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
@@ -89,14 +95,14 @@ impl Element for Surface {
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
+            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
             allow(unused_variables)
         )]
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         #[cfg_attr(
-            not(any(target_os = "macos", target_os = "ios")),
+            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
             allow(unused_variables)
         )]
         window: &mut Window,
@@ -113,6 +119,8 @@ impl Element for Surface {
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
             }
+            #[cfg(target_os = "windows")]
+            source => window.paint_windows_surface(bounds, source.clone()),
             #[allow(unreachable_patterns)]
             _ => {}
         }
