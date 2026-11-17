@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026 for video: macOS underlays.
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -879,6 +880,10 @@ vertex SurfaceVertexOutput surface_vertex(
       device_position,
       texture_position,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
+}
+
+fragment float4 underlay_hole_fragment(SurfaceFragmentInput input [[stage_in]]) {
+  return float4(0.0);
 }
 
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],

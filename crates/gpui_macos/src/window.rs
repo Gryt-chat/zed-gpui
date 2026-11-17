@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026 for video: macOS underlays.
 use crate::{
     BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -659,6 +660,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    /// Each underlay's view under GPUI's own, by id, with the layer it's hosting.
+    underlay_views: std::collections::HashMap<u64, (Retained<AnyObject>, usize)>,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -1124,6 +1127,7 @@ impl MacWindow {
                     None => FrameSource::DisplayLink(None),
                 },
                 renderer,
+                underlay_views: Default::default(),
                 request_frame_callback: None,
                 event_callback: None,
                 activate_callback: None,
@@ -2146,6 +2150,7 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+        this.place_underlays();
     }
 
     // GPUI calls this without waking the frame waker when a window only needs
@@ -4146,6 +4151,81 @@ mod tests {
                 .instance_variable(c"deviceDescription")
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
+        }
+    }
+}
+
+/// Layers an app hands in for `SurfaceSource::Underlay`, by id, each held retained.
+static UNDERLAYS: std::sync::Mutex<Option<std::collections::HashMap<u64, usize>>> = std::sync::Mutex::new(None);
+
+/// Puts `layer` (a `CALayer`) under the window wherever a `surface(SurfaceSource::Underlay(id))` is drawn.
+pub fn register_underlay(id: u64, layer: Retained<AnyObject>) {
+    let raw = Retained::into_raw(layer) as usize;
+    if let Some(old) = UNDERLAYS.lock().unwrap().get_or_insert_with(Default::default).insert(id, raw) {
+        // SAFETY: the registry took this reference with into_raw and gives it back once.
+        drop(unsafe { Retained::from_raw(old as *mut AnyObject) });
+    }
+}
+
+/// Lets go of the layer under `id`; the window takes it out on its next frame.
+pub fn unregister_underlay(id: u64) {
+    if let Some(old) = UNDERLAYS.lock().unwrap().as_mut().and_then(|m| m.remove(&id)) {
+        // SAFETY: as in register_underlay.
+        drop(unsafe { Retained::from_raw(old as *mut AnyObject) });
+    }
+}
+
+impl MacWindowState {
+    /// Moves each registered underlay to where its hole was drawn this frame, and hides the rest.
+    /// Each sits in a layer-hosting view of its own, just under GPUI's view.
+    fn place_underlays(&mut self) {
+        let placements = std::mem::take(&mut self.renderer.underlay_placements);
+        if placements.is_empty() && self.underlay_views.is_empty() {
+            return;
+        }
+        let registry: std::collections::HashMap<u64, usize> = UNDERLAYS.lock().unwrap().clone().unwrap_or_default();
+        // SAFETY: AppKit calls on views this window owns and layers the registry keeps alive, on the main thread.
+        unsafe {
+            let scale: f64 = msg_send![self.native_window, backingScaleFactor];
+            let content_view: *mut AnyObject = msg_send![self.native_window, contentView];
+            let content: NSRect = msg_send![content_view, bounds];
+            let mut placed = std::collections::HashSet::new();
+            for (id, bounds, clip) in placements {
+                let Some(&raw) = registry.get(&id) else { continue };
+                let (view, held) = self.underlay_views.entry(id).or_insert_with(|| {
+                    let view: Retained<AnyObject> = msg_send![class!(NSView), new];
+                    let _: () = msg_send![
+                        content_view,
+                        addSubview: &*view,
+                        positioned: NSWindowOrderingMode::Below,
+                        relativeTo: self.native_view.as_ptr()
+                    ];
+                    (view, 0)
+                });
+                if *held != raw {
+                    let _: () = msg_send![&**view, setLayer: raw as *mut AnyObject];
+                    let _: () = msg_send![&**view, setWantsLayer: Bool::YES];
+                    *held = raw;
+                }
+                let shown = clip.intersect(&bounds);
+                let (x, y) = (shown.origin.x.0 as f64 / scale, shown.origin.y.0 as f64 / scale);
+                let (w, h) = (shown.size.width.0 as f64 / scale, shown.size.height.0 as f64 / scale);
+                let frame = NSRect::new(NSPoint::new(x, content.size.height - y - h), NSSize::new(w, h));
+                let _: () = msg_send![&**view, setFrame: frame];
+                let _: () = msg_send![&**view, setHidden: Bool::NO];
+                placed.insert(id);
+            }
+            self.underlay_views.retain(|id, (view, _)| {
+                if placed.contains(id) {
+                    return true;
+                }
+                if registry.contains_key(id) {
+                    let _: () = msg_send![&**view, setHidden: Bool::YES];
+                    return true;
+                }
+                let _: () = msg_send![&**view, removeFromSuperview];
+                false
+            });
         }
     }
 }

@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026 for video: macOS underlays.
 #![cfg(target_os = "macos")]
 //! macOS platform implementation for GPUI.
 //!
@@ -43,6 +44,7 @@ pub(crate) use platform::*;
 pub(crate) use window::*;
 
 pub use platform::MacPlatform;
+pub use window::{register_underlay, unregister_underlay};
 
 trait BoolExt {
     fn to_objc(self) -> Bool;

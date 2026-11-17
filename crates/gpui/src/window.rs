@@ -1,4 +1,4 @@
-// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay).
+// Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -5418,7 +5418,27 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            image_buffer: Some(image_buffer),
+            #[cfg(target_os = "macos")]
+            underlay: None,
+        });
+    }
+
+    /// Cut a hole for the macOS layer registered under `id`, which the window places under its own here.
+    #[cfg(target_os = "macos")]
+    pub fn paint_underlay(&mut self, bounds: Bounds<Pixels>, id: u64) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            image_buffer: None,
+            underlay: Some(id),
         });
     }
 
