@@ -144,7 +144,7 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    underlay_hole_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlay_erase_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Each underlay drawn in the last frame: its id, its bounds and its clip, in device pixels.
     pub underlay_placements: Vec<(u64, Bounds<ScaledPixels>, Bounds<ScaledPixels>)>,
     unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -398,7 +398,7 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
         )?;
 
-        let underlay_hole_pipeline_state = build_underlay_hole_pipeline_state(&device, &library)?;
+        let underlay_erase_pipeline_state = build_underlay_erase_pipeline_state(&device, &library)?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -437,7 +437,7 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
-            underlay_hole_pipeline_state,
+            underlay_erase_pipeline_state,
             underlay_placements: Vec::new(),
             unit_vertices,
             instance_buffer_pool,
@@ -1419,22 +1419,39 @@ impl MetalRenderer {
             let Some(image_buffer) = &surface.image_buffer else {
                 #[cfg(target_os = "macos")]
                 if let Some(id) = surface.underlay {
-                    command_encoder.setRenderPipelineState(&self.underlay_hole_pipeline_state);
-                    let texture_size = size(DevicePixels(1), DevicePixels(1));
-                    // SAFETY: the vertex shader reads a texture size for every surface; six unit vertices
-                    // then draw one instance within the uploaded scene's surface range.
+                    // The hole is the quad shader's own rounded shape, erasing what's under it.
+                    let hole = gpui::Quad {
+                        bounds: surface.bounds,
+                        content_mask: surface.content_mask.clone(),
+                        background: gpui::black().into(),
+                        corner_radii: surface.corner_radii,
+                        ..Default::default()
+                    };
+                    command_encoder.setRenderPipelineState(&self.underlay_erase_pipeline_state);
+                    // SAFETY: one Quad, copied, at the quad shader's slot; the unit vertices and viewport
+                    // are already bound at the same slots. The surfaces buffer goes back after the draw.
                     unsafe {
                         command_encoder.setVertexBytes_length_atIndex(
-                            ptr::NonNull::from(&texture_size).cast(),
-                            mem::size_of_val(&texture_size),
-                            SurfaceInputIndex::TextureSize as usize,
+                            ptr::NonNull::from(&hole).cast(),
+                            mem::size_of_val(&hole),
+                            QuadInputIndex::Quads as usize,
+                        );
+                        command_encoder.setFragmentBytes_length_atIndex(
+                            ptr::NonNull::from(&hole).cast(),
+                            mem::size_of_val(&hole),
+                            QuadInputIndex::Quads as usize,
                         );
                         command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                             MTLPrimitiveType::Triangle,
                             0,
                             6,
                             1,
-                            first_surface + index,
+                            0,
+                        );
+                        command_encoder.setVertexBuffer_offset_atIndex(
+                            Some(&instance_bindings.surfaces.buffer),
+                            instance_bindings.surfaces.offset,
+                            SurfaceInputIndex::Surfaces as usize,
                         );
                     }
                     command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
@@ -1624,28 +1641,35 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
-/// The surface quad, written straight over what's under it: an underlay's hole, transparent.
-fn build_underlay_hole_pipeline_state(
+/// The quad shader, erasing instead of painting: what's under the shape becomes transparent,
+/// in proportion to its coverage, so an underlay's hole has the element's rounded corners.
+fn build_underlay_erase_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
-        .newFunctionWithName(&NSString::from_str("surface_vertex"))
-        .context("locating vertex function surface_vertex")?;
+        .newFunctionWithName(&NSString::from_str("quad_vertex"))
+        .context("locating vertex function quad_vertex")?;
     let fragment_fn = library
-        .newFunctionWithName(&NSString::from_str("underlay_hole_fragment"))
-        .context("locating fragment function underlay_hole_fragment")?;
+        .newFunctionWithName(&NSString::from_str("quad_fragment"))
+        .context("locating fragment function quad_fragment")?;
     let descriptor = MTLRenderPipelineDescriptor::new();
-    descriptor.setLabel(Some(&NSString::from_str("underlay_hole")));
+    descriptor.setLabel(Some(&NSString::from_str("underlay_erase")));
     descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
     descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-    color_attachment.setBlendingEnabled(false);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::Zero);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
-        .context("creating underlay_hole render pipeline")
+        .context("creating underlay_erase render pipeline")
 }
 
 fn build_path_sprite_pipeline_state(
@@ -2153,6 +2177,8 @@ mod tests {
             image_buffer: Some(image_buffer.clone()),
             #[cfg(target_os = "macos")]
             underlay: None,
+            #[cfg(target_os = "macos")]
+            corner_radii: Default::default(),
         });
         drop(image_buffer);
         scene.finish();

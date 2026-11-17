@@ -122,7 +122,12 @@ impl Element for Surface {
                 window.paint_surface(new_bounds, surface.clone());
             }
             #[cfg(target_os = "macos")]
-            SurfaceSource::Underlay(id) => window.paint_underlay(bounds, *id),
+            SurfaceSource::Underlay(id) => {
+                let mut style = Style::default();
+                style.refine(&self.style);
+                let radii = style.corner_radii.to_pixels(window.rem_size());
+                window.paint_underlay(bounds, *id, radii)
+            }
             #[cfg(target_os = "windows")]
             source => window.paint_windows_surface(bounds, source.clone()),
             #[allow(unreachable_patterns)]

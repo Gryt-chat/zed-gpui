@@ -775,6 +775,9 @@ pub struct PaintSurface {
     /// A layer registered under this id, placed under GPUI's own through a hole cut here.
     #[cfg(target_os = "macos")]
     pub underlay: Option<u64>,
+    /// The underlay hole's rounded corners.
+    #[cfg(target_os = "macos")]
+    pub corner_radii: crate::Corners<ScaledPixels>,
     #[cfg(target_os = "windows")]
     pub source: crate::SurfaceSource,
 }
