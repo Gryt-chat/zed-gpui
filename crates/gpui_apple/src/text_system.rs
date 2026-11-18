@@ -431,7 +431,7 @@ impl AppleTextSystemState {
         let scale = Transform2F::from_scale(params.scale_factor);
         let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
             params.glyph_id.0,
-            params.font_size.into(),
+            glyph_size(params).into(),
             scale,
             HintingOptions::None,
             font_kit::canvas::RasterizationOptions::GrayscaleAa,
@@ -516,7 +516,7 @@ impl AppleTextSystemState {
             }
             self.fonts[params.font_id.0]
                 .native_font()
-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
+                .clone_with_font_size(f32::from(glyph_size(params)) as CGFloat)
                 .draw_glyphs(
                     &[params.glyph_id.0 as CGGlyph],
                     &[CGPoint::new(
@@ -632,15 +632,50 @@ impl AppleTextSystemState {
             }
         }
         let typographic_bounds = line.get_typographic_bounds();
+        let width = scale_emoji_advances(&mut runs, typographic_bounds.width as f32);
         LineLayout {
             runs,
             font_size,
-            width: typographic_bounds.width.into(),
+            width: width.into(),
             ascent: max_ascent.into(),
             descent: max_descent.into(),
             len: text.len(),
         }
     }
+}
+
+/// Chromium fits Apple Color Emoji to the em box, where CoreText draws it a quarter larger than
+/// the point size. Text set in both should line up, so emoji draw and advance at this much.
+const EMOJI_SCALE: f32 = 0.8;
+
+fn glyph_size(params: &RenderGlyphParams) -> Pixels {
+    if params.is_emoji {
+        params.font_size * EMOJI_SCALE
+    } else {
+        params.font_size
+    }
+}
+
+/// Shrinks each emoji glyph's advance to `EMOJI_SCALE` and moves everything after it back.
+/// Returns the line's new width.
+fn scale_emoji_advances(runs: &mut [ShapedRun], width: f32) -> f32 {
+    let xs: Vec<f32> = runs.iter().flat_map(|r| r.glyphs.iter().map(|g| f32::from(g.position.x))).collect();
+    if !runs.iter().any(|r| r.glyphs.iter().any(|g| g.is_emoji)) {
+        return width;
+    }
+    let mut shift = 0.0;
+    let mut i = 0;
+    for run in runs.iter_mut() {
+        for glyph in run.glyphs.iter_mut() {
+            let next = xs.get(i + 1).copied().unwrap_or(width);
+            glyph.position.x -= px(shift);
+            if glyph.is_emoji {
+                shift += (next - xs[i]).max(0.0) * (1.0 - EMOJI_SCALE);
+            }
+            i += 1;
+        }
+    }
+    width - shift
 }
 
 #[derive(Debug, Clone)]
