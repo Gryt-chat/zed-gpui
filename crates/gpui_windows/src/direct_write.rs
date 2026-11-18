@@ -832,7 +832,9 @@ impl DirectWriteState {
         }
 
         let bitmap_data = if params.is_emoji {
-            if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
+            if let Ok(painted) = self.rasterize_paint(components, params, glyph_bounds) {
+                painted
+            } else if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
                 color
             } else {
                 let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
@@ -960,6 +962,118 @@ impl DirectWriteState {
             );
         }
         Ok(bitmap.into_straight_bgra())
+    }
+
+    /// COLRv1 glyphs, which is where Segoe UI Emoji keeps its gradients, drawn by Direct2D.
+    /// Windows 10 has no `IDWriteFactory8`, so it fails here and falls back to the flat layers.
+    fn rasterize_paint(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+    ) -> Result<Vec<u8>> {
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+        };
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DeviceContext7,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Imaging::{
+            GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
+        };
+
+        let factory: IDWriteFactory8 = components.factory.cast()?;
+        let (d2d, wic) = painters().context("no Direct2D or WIC factory on this thread")?;
+        let (width, height) = (
+            glyph_bounds.size.width.0 as u32,
+            glyph_bounds.size.height.0 as u32,
+        );
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        unsafe {
+            let bitmap = wic.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let context: ID2D1DeviceContext7 =
+                d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)?.cast()?;
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let black = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+            let brush = context.CreateSolidColorBrush(&black, None)?;
+            let painted = self.with_glyph_run(params, |glyph_run, origin| -> Result<bool> {
+                let origin = Vector2::new(
+                    origin.X - glyph_bounds.origin.x.0 as f32,
+                    origin.Y - glyph_bounds.origin.y.0 as f32,
+                );
+                let runs = match factory.TranslateColorGlyphRun(
+                    origin,
+                    glyph_run,
+                    None,
+                    DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE,
+                    DWRITE_PAINT_FEATURE_LEVEL_COLR_V1,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    None,
+                    0,
+                ) {
+                    Ok(runs) => runs,
+                    Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(false),
+                    Err(error) => return Err(error.into()),
+                };
+                context.BeginDraw();
+                context.Clear(Some(&D2D1_COLOR_F::default()));
+                let mut painted = false;
+                while runs.MoveNext()?.as_bool() {
+                    let run = &*runs.GetCurrentRun()?;
+                    let at = Vector2::new(run.Base.baselineOriginX, run.Base.baselineOriginY);
+                    if (run.glyphImageFormat & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE).0 != 0 {
+                        context.DrawPaintGlyphRun(
+                            at,
+                            &run.Base.glyphRun,
+                            &brush,
+                            0,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        painted = true;
+                    } else {
+                        context.DrawGlyphRun(
+                            at,
+                            &run.Base.glyphRun,
+                            None,
+                            &brush,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+                context.EndDraw(None, None)?;
+                Ok(painted)
+            })?;
+            anyhow::ensure!(painted, "the glyph has no COLRv1 paint");
+            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+        }
+        for pixel in pixels.chunks_exact_mut(4) {
+            let alpha = pixel[3] as u32;
+            for channel in &mut pixel[..3] {
+                *channel = if alpha == 0 {
+                    0
+                } else {
+                    ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8
+                };
+            }
+        }
+        Ok(pixels)
     }
 
     fn get_typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -1137,6 +1251,34 @@ impl ColorGlyphBitmap {
         }
         bytes
     }
+}
+
+/// Made once per thread, since glyphs are rasterized one at a time and each needs both.
+fn painters() -> Option<(
+    windows::Win32::Graphics::Direct2D::ID2D1Factory1,
+    windows::Win32::Graphics::Imaging::IWICImagingFactory,
+)> {
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Factory1,
+    };
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    thread_local! {
+        static PAINTERS: std::cell::OnceCell<Option<(ID2D1Factory1, IWICImagingFactory)>> =
+            const { std::cell::OnceCell::new() };
+    }
+    PAINTERS.with(|painters| {
+        painters
+            .get_or_init(|| unsafe {
+                let d2d =
+                    D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                        .ok()?;
+                let wic =
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+                Some((d2d, wic))
+            })
+            .clone()
+    })
 }
 
 fn to_unorm8(value: f32) -> u8 {
