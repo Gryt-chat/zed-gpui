@@ -1266,3 +1266,60 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Backdrop blur
+**
+*/
+
+// `backdrop-filter: blur()` as two passes of a separable Gaussian, as shaders.metal has it. The first reads
+// a copy of the frame along x into the path scratch texture; the second reads that along y back into the frame.
+struct BackdropBlur {
+    Bounds bounds;
+    Bounds rect;
+    Corners corner_radii;
+    float2 direction;
+    float sigma;
+    float opacity;
+};
+
+struct BackdropBlurVertexOutput {
+    float4 position: SV_Position;
+    nointerpolation uint blur_id: TEXCOORD0;
+};
+
+StructuredBuffer<BackdropBlur> backdrop_blurs: register(t1);
+
+BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint blur_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    BackdropBlurVertexOutput output;
+    output.position = to_device_position(unit_vertex, backdrop_blurs[blur_id].rect);
+    output.blur_id = blur_id;
+    return output;
+}
+
+float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
+    BackdropBlur blur = backdrop_blurs[input.blur_id];
+    // Samples stay inside the element, as CSS takes the backdrop at its edge rather than past it.
+    float2 lo = blur.rect.origin + 0.5;
+    float2 hi = lo + blur.rect.size - 1.0;
+    float sigma = max(blur.sigma, 0.5);
+    int reach = int(ceil(sigma * 3.0));
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float total = 0.0;
+    [loop]
+    for (int i = -reach; i <= reach; i++) {
+        float weight = exp(-0.5 * float(i * i) / (sigma * sigma));
+        float2 at = clamp(input.position.xy + blur.direction * float(i), lo, hi);
+        sum += t_sprite.Load(int3(int2(floor(at)), 0)) * weight;
+        total += weight;
+    }
+    float4 color = sum / total;
+    // A negative opacity is the first pass, into scratch.
+    if (blur.opacity < 0.0) {
+        return float4(color.rgb, 1.0);
+    }
+    float distance = quad_sdf(input.position.xy, blur.bounds, blur.corner_radii);
+    return float4(color.rgb, blur.opacity * saturate(0.5 - distance));
+}

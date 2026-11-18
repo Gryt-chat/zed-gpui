@@ -97,8 +97,19 @@ struct DirectXResources {
     path_intermediate_msaa_texture: ID3D11Texture2D,
     path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
 
+    /// Made the first time something asks for a backdrop blur, and dropped with the rest on a resize.
+    backdrop: Option<BackdropTargets>,
+
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+}
+
+/// The back buffer has no shader view, so a blur reads a copy of the frame and writes its first pass into
+/// the path scratch texture, as Metal does.
+struct BackdropTargets {
+    frame_copy: ID3D11Texture2D,
+    frame_copy_srv: Option<ID3D11ShaderResourceView>,
+    scratch_rtv: Option<ID3D11RenderTargetView>,
 }
 
 struct DirectXRenderPipelines {
@@ -112,6 +123,9 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// A backdrop blur's first pass, written over the scratch texture, and its second, blended into the frame.
+    backdrop_blur_across: PipelineState<BackdropBlurParams>,
+    backdrop_blur_down: PipelineState<BackdropBlurParams>,
 }
 
 struct DirectXGlobalElements {
@@ -417,8 +431,7 @@ impl DirectXRenderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // shortcut: drawn unblurred here until the DirectX pass lands; Metal blurs it.
-                PrimitiveBatch::BackdropBlurs(_) => Ok(()),
+                PrimitiveBatch::BackdropBlurs(range) => self.draw_backdrop_blurs(&scene.backdrop_blurs[range]),
             }
             .with_context(|| {
                 format!(
@@ -766,6 +779,64 @@ impl DirectXRenderer {
         )
     }
 
+    /// Copies the blurred rect out of the frame, blurs that along x into the path scratch texture, then
+    /// blurs the scratch along y back into the frame. Paths are done with the scratch by now.
+    fn draw_backdrop_blurs(&mut self, blurs: &[BackdropBlur]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let (frame_copy, frame_copy_srv, scratch_rtv) = {
+            let targets = resources.backdrop_targets(&devices.device)?;
+            (targets.frame_copy.clone(), targets.frame_copy_srv.clone(), targets.scratch_rtv.clone())
+        };
+        let frame = resources.render_target.as_ref().context("render target missing")?;
+        let (width, height) = (resources.viewport.Width, resources.viewport.Height);
+        let viewport = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let context = &devices.device_context;
+        for blur in blurs {
+            let rect = blur.bounds.intersect(&blur.content_mask.bounds).intersect(&viewport);
+            if rect.is_empty() {
+                continue;
+            }
+            let copy = D3D11_BOX {
+                left: rect.origin.x.0.floor().max(0.) as u32,
+                top: rect.origin.y.0.floor().max(0.) as u32,
+                front: 0,
+                right: (rect.origin.x.0 + rect.size.width.0).ceil().min(width) as u32,
+                bottom: (rect.origin.y.0 + rect.size.height.0).ceil().min(height) as u32,
+                back: 1,
+            };
+            let params = |direction: [f32; 2], opacity: f32| BackdropBlurParams {
+                bounds: blur.bounds,
+                rect,
+                corner_radii: blur.corner_radii,
+                direction,
+                sigma: blur.sigma.0,
+                opacity,
+            };
+            // The scratch was last a path sprite's texture, in both stages; it can't be a target while bound.
+            unsafe {
+                context.VSSetShaderResources(0, Some(&[None]));
+                context.PSSetShaderResources(0, Some(&[None]));
+                context.CopySubresourceRegion(&frame_copy, 0, copy.left, copy.top, 0, frame, 0, Some(&copy));
+                context.PSSetShaderResources(0, Some(slice::from_ref(&frame_copy_srv)));
+                context.OMSetRenderTargets(Some(slice::from_ref(&scratch_rtv)), None);
+            }
+            self.pipelines.backdrop_blur_across.update_buffer(&devices.device, context, &[params([1., 0.], -1.)])?;
+            self.pipelines.backdrop_blur_across.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+            unsafe {
+                context.OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+                context.PSSetShaderResources(0, Some(slice::from_ref(&resources.path_intermediate_srv)));
+            }
+            self.pipelines.backdrop_blur_down.update_buffer(&devices.device, context, &[params([0., 1.], blur.opacity)])?;
+            self.pipelines.backdrop_blur_down.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+            unsafe { context.PSSetShaderResources(0, Some(&[None])) };
+        }
+        Ok(())
+    }
+
     fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1047,6 +1118,7 @@ impl DirectXResources {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_view,
             path_intermediate_srv,
+            backdrop: None,
             viewport,
         })
     }
@@ -1073,8 +1145,20 @@ impl DirectXResources {
         self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
         self.path_intermediate_msaa_view = path_intermediate_msaa_view;
         self.path_intermediate_srv = path_intermediate_srv;
+        self.backdrop = None;
         self.viewport = viewport;
         Ok(())
+    }
+
+    fn backdrop_targets(&mut self, device: &ID3D11Device) -> Result<&BackdropTargets> {
+        if self.backdrop.is_none() {
+            let (width, height) = (self.viewport.Width as u32, self.viewport.Height as u32);
+            let (frame_copy, frame_copy_srv) = create_path_intermediate_texture(device, width, height)?;
+            let mut scratch_rtv = None;
+            unsafe { device.CreateRenderTargetView(&self.path_intermediate_texture, None, Some(&mut scratch_rtv))? };
+            self.backdrop = Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv });
+        }
+        Ok(self.backdrop.as_ref().unwrap())
     }
 }
 
@@ -1137,6 +1221,20 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let backdrop_blur_across = PipelineState::new(
+            device,
+            "backdrop_blur_across_pipeline",
+            ShaderModule::BackdropBlur,
+            1,
+            create_blend_state_for_overwrite(device)?,
+        )?;
+        let backdrop_blur_down = PipelineState::new(
+            device,
+            "backdrop_blur_down_pipeline",
+            ShaderModule::BackdropBlur,
+            1,
+            create_blend_state(device)?,
+        )?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1148,6 +1246,8 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            backdrop_blur_across,
+            backdrop_blur_down,
         })
     }
 }
@@ -1423,6 +1523,18 @@ struct PathRasterizationSprite {
 #[repr(C)]
 struct PathSprite {
     bounds: Bounds<ScaledPixels>,
+}
+
+/// `BackdropBlur` in shaders.hlsl, field for field.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BackdropBlurParams {
+    bounds: Bounds<ScaledPixels>,
+    rect: Bounds<ScaledPixels>,
+    corner_radii: Corners<ScaledPixels>,
+    direction: [f32; 2],
+    sigma: f32,
+    opacity: f32,
 }
 
 impl Drop for DirectXRenderer {
@@ -1713,6 +1825,17 @@ fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID
 }
 
 #[inline]
+fn create_blend_state_for_overwrite(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = false.into();
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
     // device performs the blend in linear space, which is ideal.
@@ -1878,6 +2001,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BackdropBlur,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1950,6 +2074,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropBlur => match target {
+                    ShaderTarget::Vertex => BACKDROP_BLUR_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_BLUR_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -2031,6 +2159,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::BackdropBlur => "backdrop_blur",
             }
         }
     }
