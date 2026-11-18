@@ -3,7 +3,7 @@ use collections::{HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
-    base::{CFRange, TCFType},
+    base::{CFIndex, CFRange, TCFType},
     number::CFNumber,
     string::CFString,
 };
@@ -11,14 +11,14 @@ use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
-    geometry::CGPoint,
+    geometry::{CGPoint, CGSize},
 };
 use core_text::{
     font::CTFont,
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
-        kCTFontWidthTrait,
+        CTFontDescriptor, kCTFontOrientationDefault, kCTFontSlantTrait, kCTFontSymbolicTrait,
+        kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::kCTFontAttributeName,
@@ -428,10 +428,11 @@ impl AppleTextSystemState {
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let font = &self.fonts[params.font_id.0];
-        let scale = Transform2F::from_scale(params.scale_factor);
+        let (size, ctm) = emoji_raster(params);
+        let scale = Transform2F::from_scale(ctm);
         let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
             params.glyph_id.0,
-            glyph_size(params).into(),
+            size,
             scale,
             HintingOptions::None,
             font_kit::canvas::RasterizationOptions::GrayscaleAa,
@@ -491,10 +492,8 @@ impl AppleTextSystemState {
                 -glyph_bounds.origin.x.0 as CGFloat,
                 (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
             );
-            cx.scale(
-                params.scale_factor as CGFloat,
-                params.scale_factor as CGFloat,
-            );
+            let (size, ctm) = emoji_raster(params);
+            cx.scale(ctm as CGFloat, ctm as CGFloat);
 
             let subpixel_shift = params
                 .subpixel_variant
@@ -516,12 +515,12 @@ impl AppleTextSystemState {
             }
             self.fonts[params.font_id.0]
                 .native_font()
-                .clone_with_font_size(f32::from(glyph_size(params)) as CGFloat)
+                .clone_with_font_size(size as CGFloat)
                 .draw_glyphs(
                     &[params.glyph_id.0 as CGGlyph],
                     &[CGPoint::new(
-                        (subpixel_shift.x / params.scale_factor) as CGFloat,
-                        (subpixel_shift.y / params.scale_factor) as CGFloat,
+                        (subpixel_shift.x / ctm) as CGFloat,
+                        (subpixel_shift.y / ctm) as CGFloat,
                     )],
                     cx,
                 );
@@ -591,6 +590,8 @@ impl AppleTextSystemState {
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
+        // What emoji advances have given back so far, moving every later glyph left by it.
+        let mut emoji_shift = 0.0f32;
         for run in glyph_runs.into_iter() {
             let attributes = run.attributes().unwrap();
             let font = unsafe {
@@ -599,7 +600,9 @@ impl AppleTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
-            let font_id = self.id_for_native_font(font);
+            let font_id = self.id_for_native_font(font.clone());
+            let is_emoji = self.is_emoji(font_id);
+            let linear = is_emoji.then(|| emoji_linear_advances(&font, &run.glyphs()));
 
             let glyphs = match runs.last_mut() {
                 Some(run) if run.font_id == font_id => &mut run.glyphs,
@@ -611,11 +614,12 @@ impl AppleTextSystemState {
                     &mut runs.last_mut().unwrap().glyphs
                 }
             };
-            for ((&glyph_id, position), &glyph_utf16_ix) in run
+            for (n, ((&glyph_id, position), &glyph_utf16_ix)) in run
                 .glyphs()
                 .iter()
                 .zip(run.positions().iter())
                 .zip(run.string_indices().iter())
+                .enumerate()
             {
                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
                 if ix_converter.utf16_ix > glyph_utf16_ix {
@@ -625,14 +629,17 @@ impl AppleTextSystemState {
                 ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
-                    position: point(position.x as f32, position.y as f32).map(px),
+                    position: point(position.x as f32 - emoji_shift, position.y as f32).map(px),
                     index: ix_converter.utf8_ix,
-                    is_emoji: self.is_emoji(font_id),
+                    is_emoji,
                 });
+                if let Some((natural, linear)) = linear.as_ref().and_then(|l| l.get(n)) {
+                    emoji_shift += natural - linear;
+                }
             }
         }
         let typographic_bounds = line.get_typographic_bounds();
-        let width = scale_emoji_advances(&mut runs, typographic_bounds.width as f32);
+        let width = typographic_bounds.width as f32 - emoji_shift;
         LineLayout {
             runs,
             font_size,
@@ -644,38 +651,31 @@ impl AppleTextSystemState {
     }
 }
 
-/// Chromium fits Apple Color Emoji to the em box, where CoreText draws it a quarter larger than
-/// the point size. Text set in both should line up, so emoji draw and advance at this much.
-const EMOJI_SCALE: f32 = 0.8;
-
-fn glyph_size(params: &RenderGlyphParams) -> Pixels {
+/// Apple Color Emoji sets small sizes looser and larger than the point size, and only scales
+/// linearly from about 24pt. Chromium asks for the device size, so on 2x it always gets the
+/// linear metrics; this does the same for the bitmap, drawn at device size under no CTM.
+fn emoji_raster(params: &RenderGlyphParams) -> (f32, f32) {
+    let size = f32::from(params.font_size);
     if params.is_emoji {
-        params.font_size * EMOJI_SCALE
+        (size * params.scale_factor, 1.0)
     } else {
-        params.font_size
+        (size, params.scale_factor)
     }
 }
 
-/// Shrinks each emoji glyph's advance to `EMOJI_SCALE` and moves everything after it back.
-/// Returns the line's new width.
-fn scale_emoji_advances(runs: &mut [ShapedRun], width: f32) -> f32 {
-    let xs: Vec<f32> = runs.iter().flat_map(|r| r.glyphs.iter().map(|g| f32::from(g.position.x))).collect();
-    if !runs.iter().any(|r| r.glyphs.iter().any(|g| g.is_emoji)) {
-        return width;
+/// Each glyph's advance at the run's size, and the linear one (its 64pt advance scaled down),
+/// which is what a device-size request gives on 2x.
+fn emoji_linear_advances(font: &CTFont, glyphs: &[CGGlyph]) -> Vec<(f32, f32)> {
+    let size = font.pt_size() as f32;
+    let reference = font.clone_with_font_size(64.0);
+    let mut natural = vec![CGSize::new(0.0, 0.0); glyphs.len()];
+    let mut big = vec![CGSize::new(0.0, 0.0); glyphs.len()];
+    // SAFETY: both buffers hold one CGSize per glyph.
+    unsafe {
+        font.get_advances_for_glyphs(kCTFontOrientationDefault, glyphs.as_ptr(), natural.as_mut_ptr(), glyphs.len() as CFIndex);
+        reference.get_advances_for_glyphs(kCTFontOrientationDefault, glyphs.as_ptr(), big.as_mut_ptr(), glyphs.len() as CFIndex);
     }
-    let mut shift = 0.0;
-    let mut i = 0;
-    for run in runs.iter_mut() {
-        for glyph in run.glyphs.iter_mut() {
-            let next = xs.get(i + 1).copied().unwrap_or(width);
-            glyph.position.x -= px(shift);
-            if glyph.is_emoji {
-                shift += (next - xs[i]).max(0.0) * (1.0 - EMOJI_SCALE);
-            }
-            i += 1;
-        }
-    }
-    width - shift
+    natural.iter().zip(&big).map(|(n, b)| (n.width as f32, (b.width as f32 * size / 64.0).min(n.width as f32))).collect()
 }
 
 #[derive(Debug, Clone)]
