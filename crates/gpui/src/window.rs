@@ -4922,6 +4922,25 @@ impl Window {
             vertical_band
         }
     }
+    /// Blurs what is already painted under `bounds`, as CSS's `backdrop-filter: blur(radius)` does.
+    /// Paint it before the element's own background, which then sits on the blurred backdrop.
+    pub fn paint_backdrop_blur(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, radius: Pixels) {
+        self.invalidator.debug_assert_paint();
+        let opacity = self.element_opacity();
+        if radius <= px(0.) || opacity <= 0. {
+            return;
+        }
+        let blur = crate::BackdropBlur {
+            order: 0,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii.scale(self.scale_factor()),
+            sigma: radius.scale(self.scale_factor()),
+            opacity,
+        };
+        self.next_frame.scene.insert_primitive(blur);
+    }
+
 
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.

@@ -742,6 +742,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Blurs what is painted behind this element, as CSS's `backdrop-filter: blur(radius)`.
+    fn backdrop_blur(mut self, radius: crate::Pixels) -> Self {
+        self.style().backdrop_blur = Some(radius);
+        self
+    }
+
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);

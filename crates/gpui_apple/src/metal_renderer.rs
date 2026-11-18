@@ -145,6 +145,7 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlay_erase_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_blur_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Each underlay drawn in the last frame: its id, its bounds and its clip, in device pixels.
     pub underlay_placements: Vec<(u64, Bounds<ScaledPixels>, Bounds<ScaledPixels>)>,
     unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -216,10 +217,7 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
         layer.setMaximumDrawableCount(3);
-        // Allow texture reading for visual tests and UI automation screenshots
-        // (captures without ScreenCaptureKit). Only debug builds pay the
-        // presentation cost, even when `test-support` is compiled in.
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        // A backdrop blur reads the frame it's drawing into, so the drawable has to be readable.
         layer.setFramebufferOnly(false);
         layer.setAllowsNextDrawableTimeout(false);
         layer.setNeedsDisplayOnBoundsChange(true);
@@ -399,6 +397,14 @@ impl MetalRenderer {
         )?;
 
         let underlay_erase_pipeline_state = build_underlay_erase_pipeline_state(&device, &library)?;
+        let backdrop_blur_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "backdrop_blur",
+            "backdrop_blur_vertex",
+            "backdrop_blur_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -438,6 +444,7 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             underlay_erase_pipeline_state,
+            backdrop_blur_pipeline_state,
             underlay_placements: Vec::new(),
             unit_vertices,
             instance_buffer_pool,
@@ -953,12 +960,74 @@ impl MetalRenderer {
                     }
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    command_encoder.endEncoding();
+                    for blur in &scene.backdrop_blurs[range] {
+                        self.draw_backdrop_blur(blur, texture, viewport_size, &command_buffer)?;
+                    }
+                    command_encoder = new_command_encoder_for_texture(
+                        &command_buffer,
+                        texture,
+                        viewport_size,
+                        None,
+                    )?;
+                }
             }
         }
 
         command_encoder.endEncoding();
 
         Ok(command_buffer)
+    }
+
+    /// Blurs along x from the frame into the path scratch texture, then along y back into the frame.
+    /// Paths are done with the scratch by now: each path batch fills it afresh.
+    fn draw_backdrop_blur(
+        &self,
+        blur: &gpui::BackdropBlur,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
+        let viewport = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(
+                ScaledPixels(viewport_size.width.0 as f32),
+                ScaledPixels(viewport_size.height.0 as f32),
+            ),
+        };
+        let rect = blur.bounds.intersect(&blur.content_mask.bounds).intersect(&viewport);
+        let Some(scratch) = self.path_intermediate_texture.as_ref() else {
+            return Ok(());
+        };
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let params = |direction: [f32; 2], opacity: f32| BackdropBlurParams {
+            bounds: blur.bounds,
+            rect,
+            corner_radii: blur.corner_radii,
+            viewport: viewport_size,
+            direction,
+            sigma: blur.sigma.0,
+            opacity,
+        };
+        for (target, source, params) in [
+            (&**scratch, texture, params([1., 0.], -1.)),
+            (texture, &**scratch, params([0., 1.], blur.opacity)),
+        ] {
+            let encoder = new_command_encoder_for_texture(command_buffer, target, viewport_size, None)?;
+            encoder.setRenderPipelineState(&self.backdrop_blur_pipeline_state);
+            // SAFETY: one BackdropBlurParams, copied, at the slot both shader functions read it from.
+            unsafe {
+                encoder.setVertexBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
+                encoder.setFragmentBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
+                encoder.setFragmentTexture_atIndex(Some(source), 0);
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+            }
+            encoder.endEncoding();
+        }
+        Ok(())
     }
 
     fn draw_paths_to_intermediate(
@@ -1536,6 +1605,18 @@ impl MetalRenderer {
         }
         Ok(())
     }
+}
+
+/// `BackdropBlurParams` in shaders.metal, field for field.
+#[repr(C)]
+struct BackdropBlurParams {
+    bounds: Bounds<ScaledPixels>,
+    rect: Bounds<ScaledPixels>,
+    corner_radii: gpui::Corners<ScaledPixels>,
+    viewport: Size<DevicePixels>,
+    direction: [f32; 2],
+    sigma: f32,
+    opacity: f32,
 }
 
 fn new_command_encoder_for_texture(
