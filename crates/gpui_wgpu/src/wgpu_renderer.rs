@@ -1636,6 +1636,8 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    // shortcut: drawn unblurred here; Metal blurs it.
+                    PrimitiveBatch::BackdropBlurs(_) => {}
                 }
             }
         }
