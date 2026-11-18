@@ -15,6 +15,7 @@ doctest = false
 [features]
 default = ["gpui/default"]
 test-support = ["gpui/test-support"]
+render-to-image = ["gpui/render-to-image"]
 screen-capture = ["gpui/screen-capture", "scap"]
 
 [dependencies]

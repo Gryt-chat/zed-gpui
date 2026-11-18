@@ -33,6 +33,8 @@ test-support = [
 bench-support = ["profiler", "dep:criterion", "dep:bench_metrics"]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
+# `Window::render_to_image` without the rest of test-support, for apps that screenshot themselves.
+render-to-image = []
 inspector = ["gpui_macros/inspector"]
 # Tracks every entity handle so tests can assert nothing leaked. Also enabled
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
