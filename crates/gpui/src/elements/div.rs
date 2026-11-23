@@ -3652,7 +3652,8 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
-        if !self.click_listeners.is_empty() {
+        // A press is a mouse down and up at the centre, so a mouse-down handler answers it too.
+        if !self.click_listeners.is_empty() || !self.mouse_down_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
         if self.tracked_focus_handle.is_some() || self.focusable {

@@ -7381,6 +7381,13 @@ impl Window {
         self.last_layout.clone()
     }
 
+    /// Builds the accessibility tree from the next frame on, with no assistive technology
+    /// connected, so tooling can read it through [`Self::debug_a11y_tree_json`].
+    pub fn force_a11y_active(&mut self) {
+        self.a11y.force_active();
+        self.refresh();
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()

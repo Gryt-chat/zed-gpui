@@ -623,10 +623,14 @@ enum TextPaintPass {
     Foreground,
 }
 
-/// For [`Window::capture_layout`]: the text, and the size it measured at.
+/// For [`Window::capture_layout`] and the accessibility tree: the text, and the size it measured at.
 fn note_layout_text(window: &mut Window, text: &SharedString, layout: &TextLayout) {
     if let Some(capture) = window.layout_capture.as_mut() {
         capture.note_text(text, layout.0.borrow().as_ref().and_then(|l| l.size));
+    }
+    // Text with no node of its own names the node it's drawn in, where that node's role takes it.
+    if window.a11y.is_active() {
+        window.a11y.nodes.note_text(text);
     }
 }
 

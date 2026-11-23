@@ -217,6 +217,14 @@ impl A11y {
         !self.force_disabled
     }
 
+    /// Turns the tree on as if assistive technology had connected, unless
+    /// accessibility was forcibly disabled.
+    pub(crate) fn force_active(&self) {
+        if self.is_enabled() {
+            self.active_flag.store(true, Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.active_this_frame
     }
@@ -368,6 +376,18 @@ impl<'a> A11ySubtreeBuilder<'a> {
     }
 }
 
+/// The roles whose accessible name comes from their contents when the author gives none,
+/// after the ARIA list.
+fn named_by_contents(role: accesskit::Role) -> bool {
+    use accesskit::Role::*;
+    matches!(
+        role,
+        Button | Link | ListItem | ListBoxOption | MenuItem | MenuItemCheckBox | MenuItemRadio | Tab | TreeItem
+            | Heading | Cell | ColumnHeader | RowHeader | Row | Label | CheckBox | RadioButton | Switch | Tooltip
+            | DisclosureTriangle
+    )
+}
+
 pub(crate) struct A11yNodeBuilder {
     ids_stack: SmallVec<[NodeId; 16]>,
     nodes_stack: SmallVec<[accesskit::Node; 16]>,
@@ -375,6 +395,8 @@ pub(crate) struct A11yNodeBuilder {
     /// `HashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
     seen_ids: FxHashSet<NodeId>,
+    /// Nodes whose label is the text inside them, which more text may extend.
+    named_by_contents: FxHashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -394,6 +416,7 @@ impl A11yNodeBuilder {
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
             seen_ids: FxHashSet::default(),
+            named_by_contents: FxHashSet::default(),
             focus: None,
             active_descendant: None,
             #[cfg(debug_assertions)]
@@ -460,6 +483,29 @@ impl A11yNodeBuilder {
         self.nodes_stack.last_mut()
     }
 
+    /// Text drawn inside the current node names it, as a button's text names it in HTML,
+    /// when its role is named by its contents and its author gave it no label.
+    pub(crate) fn note_text(&mut self, text: &str) {
+        let text = text.trim();
+        let (Some(&id), Some(node)) = (self.ids_stack.last(), self.nodes_stack.last_mut()) else {
+            return;
+        };
+        if text.is_empty() || !named_by_contents(node.role()) {
+            return;
+        }
+        match node.label() {
+            None => {
+                node.set_label(text.to_string());
+                self.named_by_contents.insert(id);
+            }
+            Some(label) if self.named_by_contents.contains(&id) => {
+                let joined = format!("{label} {text}");
+                node.set_label(joined);
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {
@@ -476,6 +522,7 @@ impl A11yNodeBuilder {
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
+        self.named_by_contents.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
@@ -650,6 +697,29 @@ mod tests {
         let mut builder = A11yNodeBuilder::new();
         builder.begin_frame(None);
         builder
+    }
+
+    #[test]
+    fn text_names_a_button_but_not_a_list_and_never_overrides_a_label() {
+        let mut b = new_builder();
+        let (button, labelled, list) = (NodeId(1), NodeId(2), NodeId(3));
+        b.push(button, accesskit::Node::new(Role::Button));
+        b.note_text("Voice");
+        b.note_text(" Chat ");
+        b.pop();
+        let mut node = accesskit::Node::new(Role::Button);
+        node.set_label("Search".to_string());
+        b.push(labelled, node);
+        b.note_text("ignored");
+        b.pop();
+        b.push(list, accesskit::Node::new(Role::List));
+        b.note_text("not a name");
+        b.pop();
+        let update = b.finalize();
+        let label = |id| update.nodes.iter().find(|(n, _)| *n == id).and_then(|(_, n)| n.label().map(String::from));
+        assert_eq!(label(button).as_deref(), Some("Voice Chat"));
+        assert_eq!(label(labelled).as_deref(), Some("Search"));
+        assert_eq!(label(list), None);
     }
 
     fn new_a11y() -> A11y {
