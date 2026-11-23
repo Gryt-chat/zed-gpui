@@ -462,6 +462,10 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
+                let layout_parent = window.layout_capture.as_mut().map(|capture| {
+                    let id = global_id.as_ref().and_then(|g| g.last()).map(|id| format!("{id:?}"));
+                    capture.enter(self.element.source_location(), id, bounds)
+                });
                 let node_id = window.next_frame.dispatch_tree.push_node();
                 let mut prepaint = self.element.prepaint(
                     global_id.as_ref(),
@@ -472,6 +476,9 @@ impl<E: Element> Drawable<E> {
                     cx,
                 );
                 window.next_frame.dispatch_tree.pop_node();
+                if let (Some(capture), Some(parent)) = (window.layout_capture.as_mut(), layout_parent) {
+                    capture.leave(parent);
+                }
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {

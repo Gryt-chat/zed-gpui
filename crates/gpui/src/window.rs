@@ -69,6 +69,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+pub(crate) mod layout_dump;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
@@ -1308,6 +1309,8 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
+    pub(crate) layout_capture: Option<layout_dump::LayoutCapture>,
+    last_layout: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2433,6 +2436,8 @@ impl Window {
                 accessibility_force_disabled,
                 initial_window_title,
             ),
+            layout_capture: None,
+            last_layout: None,
         })
     }
 
@@ -4004,6 +4009,10 @@ impl Window {
                 prepaint: paint_start.duration_since(prepaint_start),
                 paint: Instant::now().duration_since(paint_start),
             });
+
+        if let Some(capture) = self.layout_capture.take() {
+            self.last_layout = Some(capture.into_json(self.viewport_size, self.scale_factor));
+        }
 
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();
@@ -7358,6 +7367,18 @@ impl Window {
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     pub fn is_a11y_active(&self) -> bool {
         self.a11y.is_active()
+    }
+
+    /// Records every element's bounds, nesting, source location and text in the
+    /// next frame, for [`Self::debug_layout_json`].
+    pub fn capture_layout(&mut self) {
+        self.layout_capture = Some(Default::default());
+        self.refresh();
+    }
+
+    /// The last frame [`Self::capture_layout`] recorded, as JSON.
+    pub fn debug_layout_json(&self) -> Option<String> {
+        self.last_layout.clone()
     }
 
     /// Debug representation of the last frame's accessibility information.

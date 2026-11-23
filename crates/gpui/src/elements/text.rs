@@ -281,9 +281,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
+        note_layout_text(window, &SharedString::new_static(self), text_layout);
         text_layout.prepaint(bounds, self)
     }
 
@@ -355,9 +356,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
+        note_layout_text(window, self, text_layout);
         text_layout.prepaint(bounds, self.as_ref())
     }
 
@@ -581,9 +583,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
+        note_layout_text(window, &self.text, &self.layout);
         self.layout.prepaint(bounds, &self.text)
     }
 
@@ -618,6 +621,13 @@ enum TextPaintPass {
     All,
     Background,
     Foreground,
+}
+
+/// For [`Window::capture_layout`]: the text, and the size it measured at.
+fn note_layout_text(window: &mut Window, text: &SharedString, layout: &TextLayout) {
+    if let Some(capture) = window.layout_capture.as_mut() {
+        capture.note_text(text, layout.0.borrow().as_ref().and_then(|l| l.size));
+    }
 }
 
 struct TextLayoutInner {
