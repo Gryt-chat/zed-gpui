@@ -166,6 +166,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
 
     let source_run_count = layout.runs.len();
     layout.runs.resize_with(final_run_count, || ShapedRun {
+        font_size: None,
         font_id: FontId(0),
         glyphs: Vec::new(),
     });
@@ -190,6 +191,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
                         .drain(glyph_start..glyph_end),
                 );
                 layout.runs[destination_index] = ShapedRun {
+                    font_size: None,
                     font_id: segment.font_id,
                     glyphs,
                 };
@@ -374,6 +376,7 @@ mod tests {
                 let glyphs = (index..index + length).map(glyph).collect();
                 index += length;
                 ShapedRun {
+                    font_size: None,
                     font_id: FontId(font),
                     glyphs,
                 }
@@ -438,6 +441,7 @@ mod tests {
                 run.glyphs.push(glyph);
             } else {
                 layout.runs.push(ShapedRun {
+                    font_size: None,
                     font_id,
                     glyphs: vec![glyph],
                 });

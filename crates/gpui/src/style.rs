@@ -483,6 +483,12 @@ pub struct TextStyle {
 
     /// The number of lines to display before truncating the text
     pub line_clamp: Option<usize>,
+
+    /// Space added after each glyph, as CSS `letter-spacing` does.
+    pub letter_spacing: Option<Pixels>,
+
+    /// A highlight's own font size, for its run only. The line keeps `font_size`.
+    pub run_font_size: Option<Pixels>,
 }
 
 impl Default for TextStyle {
@@ -504,6 +510,8 @@ impl Default for TextStyle {
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
+            letter_spacing: None,
+            run_font_size: None,
         }
     }
 }
@@ -537,6 +545,14 @@ impl TextStyle {
 
         if let Some(strikethrough) = style.strikethrough {
             self.strikethrough = Some(strikethrough);
+        }
+
+        if let Some(size) = style.font_size {
+            self.run_font_size = Some(size);
+        }
+
+        if let Some(spacing) = style.letter_spacing {
+            self.letter_spacing = Some(spacing);
         }
 
         self
@@ -573,6 +589,8 @@ impl TextStyle {
             background_color: self.background_color,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            font_size: self.run_font_size,
+            letter_spacing: self.letter_spacing,
         }
     }
 }
@@ -601,6 +619,12 @@ pub struct HighlightStyle {
 
     /// Similar to the CSS `opacity` property, this will cause the text to be less vibrant.
     pub fade_out: Option<f32>,
+
+    /// This run's own font size. It sits on the line's baseline, as an inline span does.
+    pub font_size: Option<Pixels>,
+
+    /// Space added after each glyph, as CSS `letter-spacing` does.
+    pub letter_spacing: Option<Pixels>,
 }
 
 impl Eq for HighlightStyle {}
@@ -616,6 +640,8 @@ impl Hash for HighlightStyle {
         state.write_u32(u32::from_be_bytes(
             self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
         ));
+        self.font_size.hash(state);
+        self.letter_spacing.hash(state);
     }
 }
 
@@ -913,6 +939,8 @@ impl From<&TextStyle> for HighlightStyle {
             underline: other.underline,
             strikethrough: other.strikethrough,
             fade_out: None,
+            font_size: other.run_font_size,
+            letter_spacing: other.letter_spacing,
         }
     }
 }
@@ -953,6 +981,8 @@ impl HighlightStyle {
                         .unwrap_or(source_fade)
                 })
                 .or(self.fade_out),
+            font_size: other.font_size.or(self.font_size),
+            letter_spacing: other.letter_spacing.or(self.letter_spacing),
         }
     }
 }
@@ -1355,6 +1385,8 @@ mod tests {
         );
 
         let style_b = HighlightStyle {
+            font_size: None,
+            letter_spacing: None,
             color: Some(red()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
@@ -1387,6 +1419,8 @@ mod tests {
         let style_c = expected_style;
 
         let style_d = HighlightStyle {
+            font_size: None,
+            letter_spacing: None,
             color: Some(blue().alpha(0.7)),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),
@@ -1404,6 +1438,8 @@ mod tests {
         };
 
         let expected_style = HighlightStyle {
+            font_size: None,
+            letter_spacing: None,
             color: Some(red().blend(blue().alpha(0.7))),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),

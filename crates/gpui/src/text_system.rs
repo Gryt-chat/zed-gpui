@@ -723,6 +723,7 @@ impl WindowTextSystem {
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
+        let mut shapes = Vec::<RunShape>::new();
 
         let mut lines = SmallVec::new();
         let max_wrap_lines = line_clamp;
@@ -730,6 +731,7 @@ impl WindowTextSystem {
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
+            shapes.clear();
 
             let mut decoration_runs = <Vec<DecorationRun>>::with_capacity(32);
             let mut run_start = line_start;
@@ -764,6 +766,7 @@ impl WindowTextSystem {
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
+                    && shapes.last() == Some(&run.shape())
                 {
                     font_run.len += run_len_within_line;
                 } else {
@@ -771,6 +774,7 @@ impl WindowTextSystem {
                         len: run_len_within_line,
                         font_id,
                     });
+                    shapes.push(run.shape());
                 }
 
                 // Preserve the remainder of the run for the next line
@@ -785,6 +789,7 @@ impl WindowTextSystem {
                 &line_text,
                 font_size,
                 &font_runs,
+                shapes_or_none(&shapes),
                 wrap_width,
                 max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
             );
@@ -859,6 +864,7 @@ impl WindowTextSystem {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
+        let mut shapes = Vec::<RunShape>::new();
 
         for run in runs.iter() {
             let decoration_changed = if let Some(last_run) = last_run
@@ -878,6 +884,7 @@ impl WindowTextSystem {
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
+                && shapes.last() == Some(&run.shape())
             {
                 font_run.len += run.len;
             } else {
@@ -885,6 +892,7 @@ impl WindowTextSystem {
                     len: run.len,
                     font_id,
                 });
+                shapes.push(run.shape());
             }
         }
 
@@ -892,6 +900,7 @@ impl WindowTextSystem {
             &SharedString::new(text),
             font_size,
             &font_runs,
+            shapes_or_none(&shapes),
             force_width,
         );
 
@@ -912,6 +921,7 @@ impl WindowTextSystem {
                     len: buffer.len(),
                     font_id,
                 }],
+                &[],
                 None,
             )
             .width
@@ -1080,6 +1090,21 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// This run's own font size, when it isn't the line's.
+    pub font_size: Option<Pixels>,
+    /// Space added after each glyph, as CSS `letter-spacing` does.
+    pub letter_spacing: Option<Pixels>,
+}
+
+impl TextRun {
+    fn shape(&self) -> RunShape {
+        RunShape { font_size: self.font_size, letter_spacing: self.letter_spacing }
+    }
+}
+
+/// The shapes beside `font_runs`, or none at all when every run is plain.
+fn shapes_or_none(shapes: &[RunShape]) -> &[RunShape] {
+    if shapes.iter().all(|s| *s == RunShape::default()) { &[] } else { shapes }
 }
 
 #[cfg(all(target_os = "macos", test))]

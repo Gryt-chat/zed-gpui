@@ -524,6 +524,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the space added after each glyph, as CSS `letter-spacing` does.
+    ///
+    /// This value cascades to its child elements.
+    fn letter_spacing(mut self, spacing: impl Into<crate::Pixels>) -> Self {
+        self.text_style().letter_spacing = Some(spacing.into());
+        self
+    }
+
     /// Sets the background color of this element.
     ///
     /// This value cascades to its child elements.
