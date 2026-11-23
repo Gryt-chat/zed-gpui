@@ -37,6 +37,8 @@ pub struct LineLayout {
 pub struct ShapedRun {
     /// The font id for this run
     pub font_id: FontId,
+    /// This run's own font size, when it differs from the line's.
+    pub font_size: Option<Pixels>,
     /// The glyphs that make up this run
     pub glyphs: Vec<ShapedGlyph>,
 }
@@ -149,6 +151,7 @@ impl LineLayout {
             if split_pos > 0 {
                 left_runs.push(ShapedRun {
                     font_id: run.font_id,
+                    font_size: run.font_size,
                     glyphs: run.glyphs[..split_pos].to_vec(),
                 });
             }
@@ -165,6 +168,7 @@ impl LineLayout {
                     .collect();
                 right_runs.push(ShapedRun {
                     font_id: run.font_id,
+                    font_size: run.font_size,
                     glyphs: right_glyphs,
                 });
             }
@@ -599,6 +603,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        shapes: &[RunShape],
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
     ) -> Arc<WrappedLineLayout>
@@ -611,6 +616,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            shapes,
             wrap_width,
             force_width: None,
         } as &dyn AsCacheKeyRef;
@@ -633,7 +639,7 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, shapes, None);
             let wrap_boundaries = if let Some(wrap_width) = wrap_width {
                 unwrapped_layout.compute_wrap_boundaries(
                     text.as_ref(),
@@ -653,6 +659,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                shapes: SmallVec::from(shapes),
                 wrap_width,
                 force_width: None,
             });
@@ -673,6 +680,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        shapes: &[RunShape],
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout>
     where
@@ -684,6 +692,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            shapes,
             wrap_width: None,
             force_width,
         } as &dyn AsCacheKeyRef;
@@ -705,9 +714,7 @@ impl LineLayoutCache {
             layout
         } else {
             let text = SharedString::from(text);
-            let mut layout = self
-                .platform_text_system
-                .layout_line(&text, font_size, runs);
+            let mut layout = shape_runs(&*self.platform_text_system, &text, font_size, runs, shapes);
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -717,6 +724,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                shapes: SmallVec::from(shapes),
                 wrap_width: None,
                 force_width,
             });
@@ -783,6 +791,82 @@ pub struct FontRun {
     pub font_id: FontId,
 }
 
+/// How one [`FontRun`] differs from its line beyond the font: its own size, and space
+/// added after each glyph. Passed beside the font runs, one each, or not at all.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct RunShape {
+    /// The run's font size, when it isn't the line's.
+    pub font_size: Option<Pixels>,
+    /// Added after every glyph in the run, as CSS `letter-spacing` does.
+    pub letter_spacing: Option<Pixels>,
+}
+
+/// Shapes `runs`, each stretch of one size at that size, then spaces their letters.
+/// Without `shapes` this is the platform's own layout.
+fn shape_runs(
+    platform: &dyn PlatformTextSystem,
+    text: &str,
+    font_size: Pixels,
+    runs: &[FontRun],
+    shapes: &[RunShape],
+) -> LineLayout {
+    if shapes.is_empty() {
+        return platform.layout_line(text, font_size, runs);
+    }
+    let size_of = |i: usize| shapes.get(i).and_then(|s| s.font_size).unwrap_or(font_size);
+    let mut layout = if (0..runs.len()).all(|i| size_of(i) == font_size) {
+        platform.layout_line(text, font_size, runs)
+    } else {
+        // Each stretch of one size is shaped on its own, so kerning stops at a size change.
+        let mut out = LineLayout { font_size, len: text.len(), ..Default::default() };
+        let (mut i, mut start, mut x) = (0, 0, px(0.));
+        while i < runs.len() {
+            let size = size_of(i);
+            let mut j = i;
+            let mut len = 0;
+            while j < runs.len() && size_of(j) == size {
+                len += runs[j].len;
+                j += 1;
+            }
+            let part = platform.layout_line(&text[start..start + len], size, &runs[i..j]);
+            out.ascent = out.ascent.max(part.ascent);
+            out.descent = out.descent.max(part.descent);
+            for mut run in part.runs {
+                for glyph in &mut run.glyphs {
+                    glyph.position.x += x;
+                    glyph.index += start;
+                }
+                run.font_size = (size != font_size).then_some(size);
+                out.runs.push(run);
+            }
+            x += part.width;
+            start += len;
+            i = j;
+        }
+        out.width = x;
+        out
+    };
+    // `letter-spacing` goes after every glyph of a spaced run, the last one included.
+    let mut ends = Vec::with_capacity(runs.len());
+    let mut end = 0;
+    for (i, run) in runs.iter().enumerate() {
+        end += run.len;
+        ends.push((end, shapes.get(i).and_then(|s| s.letter_spacing)));
+    }
+    if ends.iter().any(|(_, s)| s.is_some()) {
+        let mut shift = px(0.);
+        for run in &mut layout.runs {
+            for glyph in &mut run.glyphs {
+                glyph.position.x += shift;
+                let spacing = ends.iter().find(|(end, _)| glyph.index < *end).and_then(|(_, s)| *s);
+                shift += spacing.unwrap_or_default();
+            }
+        }
+        layout.width += shift;
+    }
+    layout
+}
+
 trait AsCacheKeyRef {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_>;
 }
@@ -792,6 +876,7 @@ struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
+    shapes: SmallVec<[RunShape; 1]>,
     wrap_width: Option<Pixels>,
     force_width: Option<Pixels>,
 }
@@ -801,6 +886,7 @@ struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
     runs: &'a [FontRun],
+    shapes: &'a [RunShape],
     wrap_width: Option<Pixels>,
     force_width: Option<Pixels>,
 }
@@ -825,6 +911,7 @@ impl AsCacheKeyRef for CacheKey {
             text: &self.text,
             font_size: self.font_size,
             runs: self.runs.as_slice(),
+            shapes: self.shapes.as_slice(),
             wrap_width: self.wrap_width,
             force_width: self.force_width,
         }
@@ -860,6 +947,27 @@ mod tests {
     use super::*;
     use crate::GlyphId;
 
+    #[test]
+    fn a_run_can_have_its_own_size_and_letter_spacing() {
+        let platform = crate::NoopTextSystem;
+        let runs = [FontRun { len: 2, font_id: FontId(0) }, FontRun { len: 2, font_id: FontId(0) }];
+        let em = shape_runs(&platform, "abcd", px(10.), &runs, &[]).width.0 / 4.0;
+
+        let shapes = [RunShape::default(), RunShape { font_size: Some(px(5.)), letter_spacing: Some(px(1.)) }];
+        let layout = shape_runs(&platform, "abcd", px(10.), &runs, &shapes);
+        let glyphs: Vec<(usize, f32)> =
+            layout.runs.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.index, g.position.x.0))).collect();
+        let expected = [(0, 0.), (1, em), (2, 2. * em), (3, 2.5 * em + 1.)];
+        for ((index, x), (want_index, want_x)) in glyphs.iter().zip(expected) {
+            assert_eq!(*index, want_index);
+            assert!((x - want_x).abs() < 0.01, "glyph {index} at {x}, not {want_x}");
+        }
+        assert_eq!(glyphs.len(), 4);
+        assert_eq!(layout.runs.last().unwrap().font_size, Some(px(5.)), "the smaller run paints at its own size");
+        assert_eq!(layout.runs.first().unwrap().font_size, None);
+        assert!((layout.width.0 - (3. * em + 2.)).abs() < 0.01, "two full, two half, and 1px after each spaced glyph");
+    }
+
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
         ShapedGlyph {
             id: GlyphId(0),
@@ -876,6 +984,7 @@ mod tests {
             ascent: px(12.),
             descent: px(4.),
             runs: vec![ShapedRun {
+                font_size: None,
                 font_id: FontId(0),
                 glyphs,
             }],

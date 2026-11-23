@@ -1528,7 +1528,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 context.width += metrics.width;
             }
             if !glyphs.is_empty() {
-                context.runs.push(ShapedRun { font_id, glyphs });
+                context.runs.push(ShapedRun { font_size: None, font_id, glyphs });
             }
         } else {
             let color_font = unsafe { font_face.IsColorFont().as_bool() };
@@ -1591,7 +1591,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 }
                 glyph_idx += cluster_glyph_count;
             }
-            context.runs.push(ShapedRun { font_id, glyphs });
+            context.runs.push(ShapedRun { font_size: None, font_id, glyphs });
         }
         Ok(())
     }
