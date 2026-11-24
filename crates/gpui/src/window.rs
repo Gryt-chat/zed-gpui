@@ -1269,6 +1269,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// How much bigger than the display's scale the window draws, as a browser's page zoom.
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2246,7 +2248,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = event.unzoomed(window.zoom);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2394,6 +2399,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.0,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3007,9 +3013,12 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
-        self.mouse_position = self.platform_window.mouse_position();
+        // Zoomed, the window lays out in a smaller viewport and draws it bigger.
+        let zoom = self.zoom;
+        let content = self.platform_window.content_size();
+        self.scale_factor = self.platform_window.scale_factor() * zoom;
+        self.viewport_size = size(content.width / zoom, content.height / zoom);
+        self.mouse_position = self.platform_window.mouse_position() / zoom;
 
         self.refresh();
 
@@ -3332,6 +3341,21 @@ impl Window {
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// The window's zoom, 1 being the display's own scale.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Draws the whole window `zoom` times as big, as a browser's page zoom does: layout sees a
+    /// viewport that much smaller, pointer positions are divided by it, and everything redraws.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
+        let zoom = zoom.clamp(0.25, 5.0);
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            self.bounds_changed(cx);
+        }
     }
 
     /// Overrides the display scale factor for tests.

@@ -824,6 +824,74 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// The event in a window drawn at `zoom`: every position and pixel scroll divided by it.
+    pub(crate) fn unzoomed(self, zoom: f32) -> Self {
+        if zoom == 1.0 {
+            return self;
+        }
+        let p = |at: Point<Pixels>| at / zoom;
+        match self {
+            PlatformInput::MouseDown(mut e) => {
+                e.position = p(e.position);
+                PlatformInput::MouseDown(e)
+            }
+            PlatformInput::MouseUp(mut e) => {
+                e.position = p(e.position);
+                PlatformInput::MouseUp(e)
+            }
+            PlatformInput::MousePressure(mut e) => {
+                e.position = p(e.position);
+                PlatformInput::MousePressure(e)
+            }
+            PlatformInput::MouseMove(mut e) => {
+                e.position = p(e.position);
+                PlatformInput::MouseMove(e)
+            }
+            PlatformInput::MouseExited(mut e) => {
+                e.position = p(e.position);
+                PlatformInput::MouseExited(e)
+            }
+            PlatformInput::Scroll(mut e) => {
+                e.position = p(e.position);
+                if let ScrollDelta::Pixels(d) = e.delta {
+                    e.delta = ScrollDelta::Pixels(p(d));
+                }
+                PlatformInput::Scroll(e)
+            }
+            PlatformInput::Pinch(mut e) => {
+                e.position = p(e.position);
+                PlatformInput::Pinch(e)
+            }
+            PlatformInput::LongPress(mut e) => {
+                (e.start_position, e.position) = (p(e.start_position), p(e.position));
+                PlatformInput::LongPress(e)
+            }
+            PlatformInput::TouchDrag(mut e) => {
+                (e.start_position, e.position) = (p(e.start_position), p(e.position));
+                PlatformInput::TouchDrag(e)
+            }
+            PlatformInput::BackGesture(mut e) => {
+                e.start_position = p(e.start_position);
+                PlatformInput::BackGesture(e)
+            }
+            PlatformInput::Touch(mut e) => {
+                e.position = p(e.position);
+                e.predicted_position = e.predicted_position.map(p);
+                PlatformInput::Touch(e)
+            }
+            PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }) => {
+                PlatformInput::FileDrop(FileDropEvent::Entered { position: p(position), paths })
+            }
+            PlatformInput::FileDrop(FileDropEvent::Pending { position }) => {
+                PlatformInput::FileDrop(FileDropEvent::Pending { position: p(position) })
+            }
+            PlatformInput::FileDrop(FileDropEvent::Submit { position }) => {
+                PlatformInput::FileDrop(FileDropEvent::Submit { position: p(position) })
+            }
+            other => other,
+        }
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,

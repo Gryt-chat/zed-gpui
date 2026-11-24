@@ -2150,7 +2150,8 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            // Back out to the platform in its own units, so a zoomed window's IME lands right.
+            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx).map(|b| zoomed(b, window.zoom())))
             .ok()
             .flatten()
     }
@@ -2158,8 +2159,12 @@ impl PlatformInputHandler {
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
+                let zoom = window.zoom();
                 self.handler
                     .selection_bounds_for_range(range_utf16, window, cx)
+                    .into_iter()
+                    .map(|b| zoomed(b, zoom))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -2227,7 +2232,7 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| self.handler.character_index_for_point(point / window.zoom(), window, cx))
             .ok()
             .flatten()
     }
@@ -4015,4 +4020,9 @@ mod tests {
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
     }
+}
+
+/// Window units back to the platform's, for a window drawn at `zoom`.
+fn zoomed(b: Bounds<Pixels>, zoom: f32) -> Bounds<Pixels> {
+    Bounds::new(point(b.origin.x * zoom, b.origin.y * zoom), size(b.size.width * zoom, b.size.height * zoom))
 }
