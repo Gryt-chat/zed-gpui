@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
+// Changed by Gryt-chat in 2026: element scale, applied as primitives are inserted.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point, size,
 };
 use std::{
     fmt::Debug,
@@ -52,6 +53,138 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub backdrop_blurs: Vec<BackdropBlur>,
+    pub(crate) element_scale: Option<ElementScale>,
+}
+
+/// What `Window::with_element_scale` applies to each primitive: `p * scale + offset`,
+/// clipped to `outer`, the content mask from outside the scaled subtree.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ElementScale {
+    pub scale: f32,
+    pub offset: Point<ScaledPixels>,
+    pub outer: Bounds<ScaledPixels>,
+}
+
+impl ElementScale {
+    /// `self` applied after `inner`, keeping this one's outer mask.
+    pub fn then(&self, inner: ElementScale) -> ElementScale {
+        ElementScale {
+            scale: self.scale * inner.scale,
+            offset: self.point(inner.offset),
+            outer: self.outer,
+        }
+    }
+
+    fn length(&self, l: ScaledPixels) -> ScaledPixels {
+        ScaledPixels(l.0 * self.scale)
+    }
+
+    fn point(&self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        point(
+            ScaledPixels(p.x.0 * self.scale + self.offset.x.0),
+            ScaledPixels(p.y.0 * self.scale + self.offset.y.0),
+        )
+    }
+
+    fn bounds(&self, b: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: self.point(b.origin),
+            size: size(self.length(b.size.width), self.length(b.size.height)),
+        }
+    }
+
+    fn mask(&self, m: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.bounds(m.bounds).intersect(&self.outer),
+        }
+    }
+
+    fn corners(&self, c: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+        c.map(|r| self.length(*r))
+    }
+
+    fn transformation(&self, t: TransformationMatrix) -> TransformationMatrix {
+        let r = t.rotation_scale;
+        TransformationMatrix {
+            rotation_scale: [
+                [r[0][0] * self.scale, r[0][1] * self.scale],
+                [r[1][0] * self.scale, r[1][1] * self.scale],
+            ],
+            translation: [
+                t.translation[0] * self.scale + self.offset.x.0,
+                t.translation[1] * self.scale + self.offset.y.0,
+            ],
+        }
+    }
+
+    fn apply(&self, primitive: &mut Primitive) {
+        match primitive {
+            Primitive::Shadow(s) => {
+                s.bounds = self.bounds(s.bounds);
+                s.content_mask = self.mask(s.content_mask);
+                s.blur_radius = self.length(s.blur_radius);
+                s.corner_radii = self.corners(s.corner_radii);
+                s.element_bounds = self.bounds(s.element_bounds);
+                s.element_corner_radii = self.corners(s.element_corner_radii);
+            }
+            Primitive::Quad(q) => {
+                q.bounds = self.bounds(q.bounds);
+                q.content_mask = self.mask(q.content_mask);
+                q.corner_radii = self.corners(q.corner_radii);
+                q.border_widths = q.border_widths.map(|w| self.length(*w));
+            }
+            Primitive::Path(p) => {
+                p.bounds = self.bounds(p.bounds);
+                p.content_mask = self.mask(p.content_mask.clone());
+                for v in &mut p.vertices {
+                    v.xy_position = self.point(v.xy_position);
+                    v.content_mask = self.mask(v.content_mask.clone());
+                }
+            }
+            Primitive::Underline(u) => {
+                u.bounds = self.bounds(u.bounds);
+                u.content_mask = self.mask(u.content_mask);
+                u.thickness = self.length(u.thickness);
+            }
+            // A sprite's transformation works in absolute device pixels, so a turned one is
+            // scaled through its matrix rather than its bounds.
+            Primitive::MonochromeSprite(s) => {
+                if s.transformation == TransformationMatrix::unit() {
+                    s.bounds = self.bounds(s.bounds);
+                } else {
+                    s.transformation = self.transformation(s.transformation);
+                }
+                s.content_mask = self.mask(s.content_mask);
+            }
+            Primitive::SubpixelSprite(s) => {
+                if s.transformation == TransformationMatrix::unit() {
+                    s.bounds = self.bounds(s.bounds);
+                } else {
+                    s.transformation = self.transformation(s.transformation);
+                }
+                s.content_mask = self.mask(s.content_mask);
+            }
+            Primitive::PolychromeSprite(s) => {
+                s.bounds = self.bounds(s.bounds);
+                s.content_mask = self.mask(s.content_mask);
+                s.corner_radii = self.corners(s.corner_radii);
+            }
+            Primitive::Surface(s) => {
+                s.bounds = self.bounds(s.bounds);
+                s.content_mask = self.mask(s.content_mask);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    s.corner_radii = self.corners(s.corner_radii);
+                }
+            }
+            Primitive::BackdropBlur(b) => {
+                b.bounds = self.bounds(b.bounds);
+                b.content_mask = self.mask(b.content_mask);
+                b.corner_radii = self.corners(b.corner_radii);
+                b.sigma = self.length(b.sigma);
+            }
+        }
+    }
 }
 
 #[expect(missing_docs)]
@@ -89,6 +222,9 @@ impl Scene {
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
+        if let Some(scale) = &self.element_scale {
+            scale.apply(&mut primitive);
+        }
         let clipped_bounds = primitive
             .bounds()
             .intersect(&primitive.content_mask().bounds);
@@ -1010,5 +1146,84 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod element_scale_tests {
+    use super::*;
+
+    fn px(v: f32) -> ScaledPixels {
+        ScaledPixels(v)
+    }
+
+    fn about(scale: f32, c: Point<ScaledPixels>, outer: Bounds<ScaledPixels>) -> ElementScale {
+        ElementScale {
+            scale,
+            offset: point(px(c.x.0 * (1.0 - scale)), px(c.y.0 * (1.0 - scale))),
+            outer,
+        }
+    }
+
+    fn window() -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1000.0), px(800.0)),
+        }
+    }
+
+    #[test]
+    fn scales_about_the_origin_point() {
+        let s = about(0.5, point(px(100.0), px(100.0)), window());
+        assert_eq!(
+            s.point(point(px(100.0), px(100.0))),
+            point(px(100.0), px(100.0))
+        );
+        assert_eq!(
+            s.point(point(px(200.0), px(300.0))),
+            point(px(150.0), px(200.0))
+        );
+    }
+
+    #[test]
+    fn a_scale_then_its_inverse_is_identity() {
+        let c = point(px(431.0), px(764.0));
+        let both = about(0.98, c, window()).then(about(1.0 / 0.98, c, window()));
+        let p = both.point(point(px(12.0), px(700.0)));
+        assert!((p.x.0 - 12.0).abs() < 1e-3 && (p.y.0 - 700.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn masks_stay_inside_the_outer_mask() {
+        let outer = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(100.0), px(100.0)),
+        };
+        let s = about(2.0, point(px(50.0), px(50.0)), outer);
+        let m = s.mask(ContentMask { bounds: outer });
+        assert_eq!(m.bounds, outer);
+    }
+
+    #[test]
+    fn quads_scale_their_borders_and_corners() {
+        let s = about(0.5, point(px(0.0), px(0.0)), window());
+        let mut q = Primitive::Quad(Quad {
+            bounds: Bounds {
+                origin: point(px(20.0), px(40.0)),
+                size: size(px(100.0), px(50.0)),
+            },
+            content_mask: ContentMask { bounds: window() },
+            corner_radii: Corners::all(px(8.0)),
+            border_widths: Edges::all(px(2.0)),
+            ..Default::default()
+        });
+        s.apply(&mut q);
+        let Primitive::Quad(q) = q else {
+            unreachable!()
+        };
+        assert_eq!(q.bounds.origin, point(px(10.0), px(20.0)));
+        assert_eq!(q.bounds.size, size(px(50.0), px(25.0)));
+        assert_eq!(q.corner_radii.top_left, px(4.0));
+        assert_eq!(q.border_widths.left, px(1.0));
     }
 }
