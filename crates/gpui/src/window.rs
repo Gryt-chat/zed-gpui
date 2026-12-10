@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
+// Changed by Gryt-chat in 2026: `with_element_scale`.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4489,6 +4490,40 @@ impl Window {
         self.element_offset_stack.push(offset);
         let result = f(self);
         self.element_offset_stack.pop();
+        result
+    }
+
+    /// Paints everything `f` paints scaled by `scale` about `origin`, as CSS's
+    /// `transform: scale()` with that transform origin. It only changes what is drawn:
+    /// layout and hitboxes stay where they were, so the mouse still hits the unscaled
+    /// element. Content masks pushed inside `f` scale with it, and the mask from outside
+    /// still clips. Paint reused from an earlier frame keeps the scale it was painted with.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_element_scale<R>(
+        &mut self,
+        scale: f32,
+        origin: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        if scale == 1.0 {
+            return f(self);
+        }
+        let origin = origin.scale(self.scale_factor());
+        let inner = crate::scene::ElementScale {
+            scale,
+            offset: point(
+                ScaledPixels(origin.x.0 * (1.0 - scale)),
+                ScaledPixels(origin.y.0 * (1.0 - scale)),
+            ),
+            outer: self.snapped_content_mask().bounds,
+        };
+        let previous = self.next_frame.scene.element_scale;
+        self.next_frame.scene.element_scale =
+            Some(previous.map_or(inner, |outer| outer.then(inner)));
+        let result = f(self);
+        self.next_frame.scene.element_scale = previous;
         result
     }
 
