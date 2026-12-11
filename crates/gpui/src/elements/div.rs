@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: wheel glide and rubber-band ends (`ScrollGlide`).
 //! Div is the central, reusable element that most GPUI trees will be built from.
 //! It functions as a container for other elements, and provides a number of
 //! useful features for laying out and styling its children as well as binding
@@ -29,6 +30,7 @@ use crate::{
 use collections::HashMap;
 use gpui_util::ResultExt;
 use refineable::Refineable;
+use scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
@@ -2531,6 +2533,22 @@ impl Interactivity {
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
+            let mut overshoot = Point::<Pixels>::default();
+            if let Some(ongoing) = self.ongoing_scroll.as_ref() {
+                let m = &mut ongoing.borrow_mut().motion;
+                m.max = scroll_max;
+                m.viewport = bounds.size;
+                m.laid_out = true;
+                if scroll_to_bottom {
+                    m.y.cancel();
+                }
+                let now = Instant::now();
+                overshoot.x = advance(&mut m.x, &mut scroll_offset.x, scroll_max.x, bounds.size.width, now);
+                overshoot.y = advance(&mut m.y, &mut scroll_offset.y, scroll_max.y, bounds.size.height, now);
+                if m.is_active() {
+                    window.request_animation_frame();
+                }
+            }
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
@@ -2544,7 +2562,7 @@ impl Interactivity {
                 scroll_handle_state.bounds = bounds;
             }
 
-            *scroll_offset
+            *scroll_offset + overshoot
         } else {
             Point::default()
         }
@@ -3436,6 +3454,18 @@ impl Interactivity {
                         } else {
                             delta_x = Pixels::ZERO;
                         }
+                    }
+                    let glide = ongoing_scroll.as_ref().filter(|o| cx.has_global::<super::ScrollGlide>() && o.borrow().motion.laid_out);
+                    if let Some(ongoing) = glide {
+                        let m = &mut ongoing.borrow_mut().motion;
+                        let (now, precise) = (Instant::now(), event.delta.precise());
+                        let (max, view) = (m.max, m.viewport);
+                        m.x.input(-f32::from(delta_x), precise, -f32::from(scroll_offset.x), max.x.into(), view.width.into(), now);
+                        m.y.input(-f32::from(delta_y), precise, -f32::from(scroll_offset.y), max.y.into(), view.height.into(), now);
+                        if m.is_active() {
+                            cx.notify(current_view);
+                        }
+                        return;
                     }
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
@@ -5790,5 +5820,19 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+}
+
+// Offsets are negative scroll distances. A change made elsewhere (scroll_to, a scrollbar) ends the motion.
+fn advance(motion: &mut super::scroll_motion::Motion, offset: &mut Pixels, max: Pixels, viewport: Pixels, now: Instant) -> Pixels {
+    if motion.written().is_some_and(|w| (w + f32::from(*offset)).abs() > 0.5) {
+        motion.cancel();
+    }
+    match motion.step(max.into(), viewport.into(), now) {
+        Some((shown, settled)) => {
+            *offset = px(-settled);
+            px(settled - shown)
+        }
+        None => Pixels::ZERO,
     }
 }

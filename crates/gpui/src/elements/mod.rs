@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `scroll_motion`.
 mod anchored;
 mod animation;
 mod canvas;
@@ -7,6 +8,7 @@ mod div;
 mod image_cache;
 mod img;
 mod list;
+pub(crate) mod scroll_motion;
 mod surface;
 mod svg;
 mod text;
@@ -21,6 +23,7 @@ pub use div::*;
 pub use image_cache::*;
 pub use img::*;
 pub use list::*;
+pub use scroll_motion::ScrollGlide;
 pub use surface::*;
 pub use svg::*;
 pub use text::*;
