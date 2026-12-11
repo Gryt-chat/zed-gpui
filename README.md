@@ -30,6 +30,7 @@ The whole Zed tree at [`b5cd310`](https://github.com/zed-industries/zed/commit/b
 | Blur | A backdrop blur, drawn on Metal and DirectX |
 | Emoji | Apple Color Emoji at Chromium's size, and COLRv1 emoji through Direct2D on Windows |
 | Text | Font size and letter spacing per text run |
+| Images | A picture drawn at under half its size is drawn from a copy halved with a filter, so it doesn't alias |
 | Zoom | Page zoom for the whole window, and `Window::with_element_scale` |
 | Testing | `Window::render_to_image`, and `Window::capture_layout` to read a frame like the DOM |
 | Accessibility | Nodes are named by their text, and mouse-down handlers offer Click |
