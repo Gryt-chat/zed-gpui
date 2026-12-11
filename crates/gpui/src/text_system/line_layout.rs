@@ -272,8 +272,10 @@ impl LineLayout {
 
             let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
             let width = next_x - last_boundary_x;
+            // A space after a word hangs past the edge, as in CSS, instead of wrapping that word.
+            let hangs = byte == b' ' && current_segment.is_some();
 
-            if width > wrap_width && boundary > last_boundary {
+            if width > wrap_width && boundary > last_boundary && !hangs {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
                     && boundaries.len() >= max_lines.saturating_sub(1)
@@ -1057,6 +1059,27 @@ mod tests {
                 "{text:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_wrap_hangs_trailing_space() {
+        let text = "aaa bb cc";
+        let mut layout = make_layout(
+            (0..text.len())
+                .map(|index| glyph_at(index as f32 * 10., index))
+                .collect(),
+        );
+        layout.width = px(90.);
+        layout.len = text.len();
+        assert_eq!(
+            layout
+                .compute_wrap_boundaries(text, px(60.), None, &mut WrapScratch::default())
+                .as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 7
+            }],
+        );
     }
 
     #[test]
