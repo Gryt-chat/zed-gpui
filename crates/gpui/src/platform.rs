@@ -1290,6 +1290,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Activates the window with a token another program handed over, such as an
+    /// xdg-activation token on Wayland. Platforms without such tokens just activate.
+    fn activate_with_token(&self, _token: String) {
+        self.activate();
+    }
+    /// Hides the window without minimizing it; `activate` shows it again. Only Linux
+    /// implements this.
+    fn hide(&self) {}
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;

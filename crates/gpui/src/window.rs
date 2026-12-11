@@ -7047,6 +7047,18 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Focus the window with an activation token another program handed over, such as
+    /// the xdg-activation token of a clicked notification or of a second launch.
+    pub fn activate_window_with_token(&self, token: String) {
+        self.platform_window.activate_with_token(token);
+    }
+
+    /// Hide the window at the platform level; [`Self::activate_window`] shows it again.
+    /// Only Linux implements this.
+    pub fn hide_window(&self) {
+        self.platform_window.hide();
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();

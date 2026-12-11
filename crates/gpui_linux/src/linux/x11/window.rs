@@ -279,6 +279,8 @@ pub struct X11WindowState {
     maximized_vertical: bool,
     maximized_horizontal: bool,
     hidden: bool,
+    /// Unmapped by [`PlatformWindow::hide`]; `activate` maps it again.
+    withdrawn: bool,
     active: bool,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
@@ -848,6 +850,7 @@ impl X11WindowState {
                 maximized_vertical: false,
                 maximized_horizontal: false,
                 hidden: false,
+                withdrawn: false,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1384,6 +1387,35 @@ impl X11WindowStatePtr {
     }
 }
 
+impl X11Window {
+    fn activate_at(&self, time: u32) {
+        if std::mem::take(&mut self.0.state.borrow_mut().withdrawn) {
+            check_reply(
+                || "X11 MapWindow failed.",
+                self.0.xcb.map_window(self.0.x_window),
+            )
+            .log_err();
+        }
+        let data = [1, time, 0, 0, 0];
+        let message = xproto::ClientMessageEvent::new(
+            32,
+            self.0.x_window,
+            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
+            data,
+        );
+        self.0
+            .xcb
+            .send_event(
+                false,
+                self.0.state.borrow().x_root_window,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                message,
+            )
+            .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+}
+
 impl PlatformWindow for X11Window {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.state.borrow().bounds
@@ -1528,22 +1560,29 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
-        let message = xproto::ClientMessageEvent::new(
-            32,
-            self.0.x_window,
-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
-            data,
-        );
-        self.0
-            .xcb
-            .send_event(
-                false,
-                self.0.state.borrow().x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            )
-            .log_err();
+        self.activate_at(xproto::Time::CURRENT_TIME.into());
+    }
+
+    fn activate_with_token(&self, token: String) {
+        // A startup notification id ends in `_TIME<timestamp>` of the input that made it.
+        let time = token
+            .rsplit_once("_TIME")
+            .and_then(|(_, time)| time.parse().ok());
+        self.activate_at(time.unwrap_or(xproto::Time::CURRENT_TIME.into()));
+    }
+
+    fn hide(&self) {
+        let mut state = self.0.state.borrow_mut();
+        if state.withdrawn {
+            return;
+        }
+        state.withdrawn = true;
+        drop(state);
+        check_reply(
+            || "X11 UnmapWindow failed.",
+            self.0.xcb.unmap_window(self.0.x_window),
+        )
+        .log_err();
         xcb_flush(&self.0.xcb);
     }
 

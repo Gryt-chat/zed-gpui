@@ -143,6 +143,11 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    /// Unmapped by [`PlatformWindow::hide`]; `activate` maps it again.
+    hidden: bool,
+    /// Kept to restore on a re-map, since unmapping an `xdg_toplevel` discards them.
+    title: Option<String>,
+    min_size: Option<Size<Pixels>>,
 }
 
 pub enum WaylandSurfaceState {
@@ -590,9 +595,13 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
+        let title = options
+            .titlebar
+            .and_then(|titlebar| titlebar.title)
+            .map(|title| title.to_string());
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(title.to_string());
+            if let Some(title) = title.as_ref() {
+                xdg_state.toplevel.set_title(title.clone());
             }
 
             if let Some(app_id) = options.app_id.as_ref() {
@@ -645,6 +654,9 @@ impl WaylandWindowState {
             client_inset: None,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
+            hidden: false,
+            title,
+            min_size: options.window_min_size,
         })
     }
 
@@ -974,6 +986,10 @@ impl WaylandWindowStatePtr {
 
     fn complete_frame(&self) {
         let mut state = self.state.borrow_mut();
+        if state.hidden {
+            self.frame_loop.set(FrameLoop::Unconfigured);
+            return;
+        }
 
         let frame_loop = self.frame_loop.get();
         if frame_loop == FrameLoop::AwaitingCallback {
@@ -1718,6 +1734,37 @@ impl rwh::HasDisplayHandle for WaylandWindow {
     }
 }
 
+impl WaylandWindow {
+    /// Re-maps a window `hide` unmapped: the toplevel's attributes again, then a commit with no
+    /// buffer, and the configure that answers it restarts the frame loop.
+    fn unhide(&self) {
+        let mut state = self.borrow_mut();
+        if !state.hidden {
+            return;
+        }
+        state.hidden = false;
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            if let Some(title) = state.title.clone() {
+                toplevel.set_title(title);
+            }
+            if let Some(app_id) = state.app_id.clone() {
+                toplevel.set_app_id(app_id);
+            }
+            if let Some(size) = state.min_size {
+                toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            }
+            if let Some(renderer) = state.renderer.as_ref() {
+                let max = renderer.max_texture_size() as i32;
+                toplevel.set_max_size(max, max);
+            }
+        }
+        if let Some(decoration) = state.surface_state.decoration() {
+            decoration.set_mode(state.decorations.to_xdg());
+        }
+        state.surface.commit();
+    }
+}
+
 impl PlatformWindow for WaylandWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
@@ -1865,6 +1912,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
+        self.unhide();
         let state = self.borrow();
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
@@ -1886,6 +1934,31 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn activate_with_token(&self, token: String) {
+        self.unhide();
+        let activation = self.borrow().globals.activation.clone();
+        match activation {
+            Some(activation) => activation.activate(token, &self.borrow().surface),
+            None => self.activate(),
+        }
+    }
+
+    fn hide(&self) {
+        let mut state = self.borrow_mut();
+        if state.hidden || state.surface_state.toplevel().is_none() {
+            return;
+        }
+        // A null buffer unmaps an xdg_toplevel; nothing is drawn until `unhide` re-maps it.
+        state.hidden = true;
+        state.visibility = WindowVisibility::Hidden;
+        state.pending_frame_callback = None;
+        state.surface.attach(None, 0, 0);
+        state.surface.commit();
+        drop(state);
+        self.0.frame_loop.set(FrameLoop::Unconfigured);
+        self.0.report_visibility(WindowVisibility::Hidden);
+    }
+
     fn request_attention(&self) {}
 
     fn is_active(&self) -> bool {
@@ -1901,9 +1974,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
         }
+        state.title = Some(title.to_string());
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -2024,6 +2099,9 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        if state.hidden {
+            return;
+        }
         let Some(renderer) = &mut state.renderer else {
             return;
         };
