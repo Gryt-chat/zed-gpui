@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `RenderImage::mip`, halved copies for drawing small.
 use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
@@ -6,7 +7,10 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// A source of assets for this app to use.
@@ -46,6 +50,7 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    mips: parking_lot::Mutex<Vec<(usize, u32, Arc<RenderImage>)>>,
 }
 
 impl PartialEq for RenderImage {
@@ -65,7 +70,40 @@ impl RenderImage {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data: data.into(),
+            mips: Default::default(),
         }
+    }
+
+    /// The frame halved `level` times with a tent filter, for drawing well below full size
+    /// without the aliasing of sampling a large texture once per pixel.
+    pub fn mip(&self, frame_index: usize, level: u32) -> Option<Arc<RenderImage>> {
+        let mut mips = self.mips.lock();
+        if let Some((_, _, m)) = mips.iter().find(|(f, l, _)| *f == frame_index && *l == level) {
+            return Some(m.clone());
+        }
+        let below = match level {
+            0 | 1 => None,
+            _ => mips.iter().find(|(f, l, _)| *f == frame_index && *l == level - 1).map(|(_, _, m)| m.clone()),
+        };
+        let source = match &below {
+            Some(m) => m.data.first()?.buffer(),
+            None => self.data.get(frame_index)?.buffer(),
+        };
+        let halvings = if below.is_some() { 1 } else { level };
+        let mut out = source.clone();
+        for _ in 0..halvings {
+            let (w, h) = out.dimensions();
+            out = image::imageops::resize(&out, (w / 2).max(1), (h / 2).max(1), image::imageops::FilterType::Triangle);
+        }
+        let mut m = RenderImage::new([Frame::new(out)]);
+        m.scale_factor = self.scale_factor;
+        let m = Arc::new(m);
+        mips.push((frame_index, level, m.clone()));
+        Some(m)
+    }
+
+    pub(crate) fn mips(&self) -> Vec<Arc<RenderImage>> {
+        self.mips.lock().iter().map(|(_, _, m)| m.clone()).collect()
     }
 
     /// Convert this image into a byte slice.

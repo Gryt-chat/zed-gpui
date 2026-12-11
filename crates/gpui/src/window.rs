@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 // Changed by Gryt-chat in 2026: `with_element_scale`.
+// Changed by Gryt-chat in 2026: `paint_image` draws from a halved copy when the picture is drawn small.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -5407,6 +5408,21 @@ impl Window {
             return Ok(());
         }
 
+        let source = data.size(frame_index);
+        let scale = self.scale_factor();
+        let (want_w, want_h) = (image_bounds.size.width.0 * scale, image_bounds.size.height.0 * scale);
+        let (mut w, mut h, mut level) = (source.width.0 as f32, source.height.0 as f32, 0);
+        while level < 8 && w / 2.0 >= want_w && h / 2.0 >= want_h && w >= 2.0 && h >= 2.0 {
+            w /= 2.0;
+            h /= 2.0;
+            level += 1;
+        }
+        if level > 0 {
+            if let Some(mip) = data.mip(frame_index, level) {
+                return self.paint_image(bounds, image_bounds, corner_radii, mip, 0, grayscale);
+            }
+        }
+
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -5559,6 +5575,9 @@ impl Window {
             };
 
             self.sprite_atlas.remove(&params.clone().into());
+        }
+        for mip in data.mips() {
+            self.drop_image(mip)?;
         }
 
         Ok(())
