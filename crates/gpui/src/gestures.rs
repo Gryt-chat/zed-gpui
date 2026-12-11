@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: scroll motion state on `OngoingScroll`.
 //! Touch gesture recognition vocabulary.
 //!
 //! GPUI recognizes gestures from raw [`TouchEvent`](crate::TouchEvent)s using
@@ -45,6 +46,7 @@ fn movements_oppose(left: Point<Pixels>, right: Point<Pixels>) -> bool {
 pub struct OngoingScroll {
     last_event: Option<Instant>,
     axis: Option<Axis>,
+    pub(crate) motion: crate::elements::scroll_motion::ScrollMotion,
 }
 
 impl OngoingScroll {

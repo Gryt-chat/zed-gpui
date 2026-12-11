@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: wheel glide and rubber-band ends (`ScrollGlide`).
 //! A list element that can be used to render a large number of differently sized elements
 //! efficiently. Clients of this API need to ensure that elements outside of the scrolled
 //! area do not change their height for this element to function correctly. If your elements
@@ -15,6 +16,7 @@ use crate::{
 };
 use collections::VecDeque;
 use refineable::Refineable as _;
+use scheduler::Instant;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use sum_tree::{Bias, Dimensions, SumTree};
 
@@ -73,6 +75,8 @@ struct StateInner {
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    motion: super::scroll_motion::Motion,
+    glide_anchor: Option<ListOffset>,
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +329,8 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            motion: Default::default(),
+            glide_anchor: None,
         })));
         state.splice(0..0, item_count);
         state
@@ -922,6 +928,88 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    fn scroll_max(&self, height: Pixels) -> Pixels {
+        let padding = self.last_padding.unwrap_or_default();
+        (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.))
+    }
+
+    fn current_scroll_top(&self, height: Pixels) -> Pixels {
+        match (self.scroll_anchor, self.alignment) {
+            (Some(anchor), _) => self.scroll_top(&anchor.position),
+            (None, ListAlignment::Top) => px(0.),
+            (None, ListAlignment::Bottom) => self.scroll_max(height),
+        }
+    }
+
+    fn glide_input(
+        &mut self,
+        scroll_top: &ListOffset,
+        height: Pixels,
+        delta: Point<Pixels>,
+        precise: bool,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.reset || delta.y == px(0.) {
+            return;
+        }
+        if !self.motion.is_active() {
+            self.glide_anchor = self.scroll_anchor.map(|anchor| anchor.position);
+        }
+        let current = self.current_scroll_top(height);
+        let max = self.scroll_max(height);
+        self.motion.input(-f32::from(delta.y), precise, current.into(), max.into(), height.into(), Instant::now());
+        if delta.y > px(0.) {
+            self.follow_state.stop_following();
+        }
+        if let Some(handler) = self.scroll_handler.as_mut() {
+            let visible_range = Self::visible_range(&self.items, height, scroll_top);
+            handler(
+                &ListScrollEvent {
+                    visible_range,
+                    count: self.items.summary().count,
+                    is_scrolled: self.scroll_anchor.is_some(),
+                    is_following_tail: matches!(self.follow_state, FollowState::Tail { is_following: true }),
+                },
+                window,
+                cx,
+            );
+        }
+        cx.notify(current_view);
+    }
+
+    // Returns how far past an end to draw the items. Anchors are what scroll_to and remeasuring change.
+    fn glide_step(&mut self, height: Pixels, window: &mut Window) -> Pixels {
+        let Some(written) = self.motion.written() else {
+            return Pixels::ZERO;
+        };
+        if self.scroll_anchor.map(|anchor| anchor.position) != self.glide_anchor {
+            self.motion.cancel();
+            return Pixels::ZERO;
+        }
+        let max = self.scroll_max(height);
+        self.motion.shift(f32::from(self.current_scroll_top(height)) - written);
+        let Some((shown, settled)) = self.motion.step(max.into(), height.into(), Instant::now()) else {
+            return Pixels::ZERO;
+        };
+        let settled = px(settled);
+        if self.alignment == ListAlignment::Bottom && settled >= max {
+            self.set_scroll_anchor(None);
+        } else {
+            let (start, ..) = self.items.find::<ListItemSummary, _>((), &Height(settled), Bias::Right);
+            self.set_scroll_anchor(Some(ListOffset {
+                item_ix: start.count,
+                offset_in_item: settled - start.height,
+            }));
+        }
+        self.glide_anchor = self.scroll_anchor.map(|anchor| anchor.position);
+        if self.motion.is_active() {
+            window.request_animation_frame();
+        }
+        settled - px(shown)
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1583,10 +1671,12 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        let overshoot = state.glide_step(bounds.size.height, window);
+        let drawn_at = Bounds::new(bounds.origin + point(px(0.), overshoot), bounds.size);
         let mut autoscroll = true;
         let layout = loop {
             match state.prepaint_items(
-                bounds,
+                drawn_at,
                 padding,
                 autoscroll,
                 &mut self.render_item,
@@ -1630,6 +1720,14 @@ impl Element for List {
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                if cx.has_global::<super::ScrollGlide>() {
+                    let delta = event.delta.pixel_delta(px(20.));
+                    let precise = event.delta.precise();
+                    return list_state
+                        .0
+                        .borrow_mut()
+                        .glide_input(&scroll_top, height, delta, precise, current_view, window, cx);
+                }
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
