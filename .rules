@@ -188,3 +188,15 @@ Rules emerge from validated patterns, not one-off observations. The workflow is:
 1. Agent notes a pattern during a session.
 2. Team validates the pattern in code review.
 3. A dedicated commit adds the rule with context on *why* it exists.
+
+## Gryt fork: this repo is public
+
+Code, commit messages, PR titles and bodies, and branch names are all public.
+
+- Commit as `Sivert <316918682+grytchat@users.noreply.github.com>`. Check `git config user.email` before your first commit in a new clone or worktree.
+- No machine paths, hostnames, IPs, LAN or Tailscale addresses, and nothing about where Gryt runs. Keep anything machine-specific out of the code.
+- No real people's names, accounts or numbers from production. Sample users get made-up names.
+- No employer or client names.
+- Keep the `Co-Authored-By` trailer on every commit.
+
+Gryt-only changes are marked in the files they touch, as Apache-2.0 asks. Keep doing that.
