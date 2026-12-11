@@ -73,6 +73,7 @@ struct StateInner {
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
+    top_when_short: bool,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
     motion: super::scroll_motion::Motion,
@@ -327,6 +328,7 @@ impl ListState {
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
+            top_when_short: false,
             item_measurement_ready: None,
             follow_state: FollowState::default(),
             motion: Default::default(),
@@ -341,6 +343,12 @@ impl ListState {
     /// This is useful for ensuring that the scrollbar size is correct instead of based on only rendered elements.
     pub fn measure_all(self) -> Self {
         self.0.borrow_mut().measuring_behavior = ListMeasuringBehavior::Measure(false);
+        self
+    }
+
+    /// A bottom-aligned list whose items don't fill it starts them at the top, as a block in CSS does.
+    pub fn top_when_short(self) -> Self {
+        self.0.borrow_mut().top_when_short = true;
         self
     }
 
@@ -1265,9 +1273,13 @@ impl StateInner {
                         self.set_scroll_anchor(Some(scroll_top));
                     }
                     ListAlignment::Bottom => {
+                        let mut offset_in_item = rendered_height - available_height;
+                        if self.top_when_short {
+                            offset_in_item = offset_in_item.max(px(0.));
+                        }
                         scroll_top = ListOffset {
                             item_ix: cursor.start().0,
-                            offset_in_item: rendered_height - available_height,
+                            offset_in_item,
                         };
                         self.set_scroll_anchor(None);
                     }
@@ -3418,6 +3430,51 @@ mod test {
         assert_eq!(offset.item_ix, 6);
         assert_eq!(offset.offset_in_item, px(0.));
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_short_list_starts_at_top(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        struct TestView(ListState, Rc<RefCell<Option<Pixels>>>);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let first = self.1.clone();
+                list(self.0.clone(), move |ix, _, _| {
+                    let first = first.clone();
+                    div()
+                        .h(px(20.))
+                        .w_full()
+                        .child(
+                            crate::canvas(
+                                move |bounds, _, _| {
+                                    if ix == 0 {
+                                        *first.borrow_mut() = Some(bounds.origin.y);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        )
+                        .into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        for (top_when_short, first_y) in [(false, px(40.)), (true, px(0.))] {
+            let mut state = ListState::new(3, crate::ListAlignment::Bottom, px(0.));
+            if top_when_short {
+                state = state.top_when_short();
+            }
+            let first = Rc::new(RefCell::new(None));
+            let view_first = first.clone();
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| TestView(state.clone(), view_first)).into_any_element()
+            });
+            assert_eq!(*first.borrow(), Some(first_y), "top_when_short = {top_when_short}");
+        }
     }
 
     #[gpui::test]
