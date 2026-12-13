@@ -1253,32 +1253,43 @@ impl ColorGlyphBitmap {
     }
 }
 
-/// Made once per thread, since glyphs are rasterized one at a time and each needs both.
-fn painters() -> Option<(
+type Painters = (
     windows::Win32::Graphics::Direct2D::ID2D1Factory1,
     windows::Win32::Graphics::Imaging::IWICImagingFactory,
-)> {
+);
+
+thread_local! {
+    static PAINTERS: std::cell::RefCell<Option<std::cell::OnceCell<Option<Painters>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Changed by Gryt-chat: dropping a used Direct2D factory during Windows TLS cleanup
+// can make WARP schedule work after the process thread pool has shut down.
+pub(crate) fn cache_painters_for_run() -> impl Drop {
+    let previous = PAINTERS.replace(Some(std::cell::OnceCell::new()));
+    gpui_util::defer(move || drop(PAINTERS.replace(previous)))
+}
+
+fn painters() -> Option<Painters> {
+    PAINTERS.with_borrow(|cache| match cache {
+        Some(cell) => cell.get_or_init(create_painters).clone(),
+        None => create_painters(),
+    })
+}
+
+fn create_painters() -> Option<Painters> {
     use windows::Win32::Graphics::Direct2D::{
         D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Factory1,
     };
     use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    thread_local! {
-        static PAINTERS: std::cell::OnceCell<Option<(ID2D1Factory1, IWICImagingFactory)>> =
-            const { std::cell::OnceCell::new() };
+
+    unsafe {
+        let d2d = D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        Some((d2d, wic))
     }
-    PAINTERS.with(|painters| {
-        painters
-            .get_or_init(|| unsafe {
-                let d2d =
-                    D2D1CreateFactory::<ID2D1Factory1>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                        .ok()?;
-                let wic =
-                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-                Some((d2d, wic))
-            })
-            .clone()
-    })
 }
 
 fn to_unorm8(value: f32) -> u8 {

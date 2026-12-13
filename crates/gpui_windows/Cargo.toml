@@ -84,3 +84,7 @@ windows-registry.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]
+
+[[test]]
+name = "emoji_exit"
+harness = false
