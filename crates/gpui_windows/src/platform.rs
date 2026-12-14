@@ -573,6 +573,8 @@ impl Platform for WindowsPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        // Changed by Gryt-chat: release the thread's emoji factories after the quit callback.
+        let _painters = cache_painters_for_run();
         if !self.headless {
             self.connect_initially();
         }
