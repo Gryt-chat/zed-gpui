@@ -1,6 +1,7 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 // Changed by Gryt-chat in 2026: `with_element_scale`.
 // Changed by Gryt-chat in 2026: `paint_image` draws from a halved copy when the picture is drawn small.
+// Changed by Gryt-chat in 2026: drop shadows grow their corners with the spread, as CSS does.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4893,12 +4894,19 @@ impl Window {
                 continue;
             }
             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
+            let spread = |r: Pixels| spread_corner(r, shadow.spread_radius);
+            let grown = Corners {
+                top_left: spread(corner_radii.top_left),
+                top_right: spread(corner_radii.top_right),
+                bottom_right: spread(corner_radii.bottom_right),
+                bottom_left: spread(corner_radii.bottom_left),
+            };
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
                 bounds: self.cover_bounds(shadow_bounds),
                 content_mask,
-                corner_radii: corner_radii.scale(scale_factor),
+                corner_radii: grown.scale(scale_factor),
                 color: shadow.color.opacity(opacity),
                 element_bounds,
                 element_corner_radii,
@@ -10855,5 +10863,28 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+// CSS grows a spread shadow's corners with it, and keeps square corners square.
+fn spread_corner(radius: Pixels, spread: Pixels) -> Pixels {
+    let (r, s) = (f32::from(radius), f32::from(spread));
+    if r <= 0. || s <= 0. {
+        return radius;
+    }
+    px(if r >= s { r + s } else { r + s * (1. + (r / s - 1.).powi(3)) })
+}
+
+#[cfg(test)]
+mod spread_corner_tests {
+    use super::*;
+
+    #[test]
+    fn a_spread_ring_keeps_its_corners_concentric() {
+        assert_eq!(spread_corner(px(10.), px(4.)), px(14.));
+        assert_eq!(spread_corner(px(0.), px(4.)), px(0.));
+        assert_eq!(spread_corner(px(10.), px(0.)), px(10.));
+        let small = f32::from(spread_corner(px(1.), px(4.)));
+        assert!(small > 1. && small < 5., "{small}");
     }
 }
