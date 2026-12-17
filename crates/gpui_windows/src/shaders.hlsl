@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop glass, ported from rust-glass.
 #include "alpha_correction.hlsl"
 
 cbuffer GlobalParams: register(b0) {
@@ -1330,4 +1331,361 @@ float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
     }
     float distance = quad_sdf(input.position.xy, blur.bounds, blur.corner_radii);
     return float4(color.rgb, blur.opacity * saturate(0.5 - distance));
+}
+
+/*
+**
+**              Backdrop glass
+**
+*/
+
+// Ported from rust-glass (github.com/MasterKPG/rust-glass), Copyright (c) 2026 Mohammad Amara,
+// used under Apache-2.0 (it is MIT OR Apache-2.0): its tent downsample and its glass shader.
+
+struct BackdropTent {
+    Bounds rect;
+    float2 target_size;
+    float2 source_size;
+};
+
+struct BackdropTentVertexOutput {
+    float4 position: SV_Position;
+    nointerpolation uint tent_id: TEXCOORD0;
+};
+
+StructuredBuffer<BackdropTent> backdrop_tents: register(t1);
+
+BackdropTentVertexOutput backdrop_tent_vertex(uint vertex_id: SV_VertexID, uint tent_id: SV_InstanceID) {
+    BackdropTent tent = backdrop_tents[tent_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 p = (unit_vertex * tent.rect.size + tent.rect.origin) / tent.target_size;
+    BackdropTentVertexOutput output;
+    output.position = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    output.tent_id = tent_id;
+    return output;
+}
+
+float4 backdrop_tent_fragment(BackdropTentVertexOutput input): SV_Target {
+    BackdropTent tent = backdrop_tents[input.tent_id];
+    float2 uv = input.position.xy / tent.target_size;
+    float2 px = 1.0 / tent.source_size;
+    float4 c = t_sprite.SampleLevel(s_sprite, uv, 0.0) * 4.0;
+    c += t_sprite.SampleLevel(s_sprite, uv + px * float2(-1.0, -1.0), 0.0);
+    c += t_sprite.SampleLevel(s_sprite, uv + px * float2(1.0, -1.0), 0.0);
+    c += t_sprite.SampleLevel(s_sprite, uv + px * float2(-1.0, 1.0), 0.0);
+    c += t_sprite.SampleLevel(s_sprite, uv + px * float2(1.0, 1.0), 0.0);
+    return c / 8.0;
+}
+
+struct BackdropGlass {
+    float4 bounds;
+    float4 clip;
+    float2 center;
+    float2 half_size;
+    float2 radius;
+    float power;
+    float body_half;
+    // x: 0 bends evenly, 1 only sideways. y: 0 disperses evenly, 1 only in the corners. z: darkness. w: tint follow.
+    float4 tint;
+    float4 tint_color;
+    float inner_amount;
+    float inner_height;
+    float outer_amount;
+    float outer_height;
+    float dispersion;
+    float blur;
+    float magnify;
+    float opacity;
+    float face_lo;
+    float face_hi;
+    float saturation;
+    float light_bend;
+    float rim;
+    float rim_width;
+    float dark_edge;
+    float light_spill;
+    float inner_glow;
+    float inner_shadow;
+    float rim_base;
+    float pinch;
+    float pinch_width;
+    float2 origin;
+    float shadow;
+    float shadow_radius;
+    float shadow_y;
+    float shadow_tint;
+    float2 size;
+    float2 tex_size;
+    float2 light;
+    float ppp;
+    float pad;
+};
+
+struct BackdropGlassVertexOutput {
+    float4 position: SV_Position;
+    nointerpolation uint glass_id: TEXCOORD0;
+};
+
+StructuredBuffer<BackdropGlass> backdrop_glasses: register(t1);
+
+BackdropGlassVertexOutput backdrop_glass_vertex(uint vertex_id: SV_VertexID, uint glass_id: SV_InstanceID) {
+    BackdropGlass g = backdrop_glasses[glass_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 lo = max(g.bounds.xy, g.clip.xy);
+    float2 hi = max(min(g.bounds.zw, g.clip.zw), lo);
+    BackdropGlassVertexOutput output;
+    output.position = to_device_position_impl(lerp(lo, hi, unit_vertex));
+    output.glass_id = glass_id;
+    return output;
+}
+
+// Signed distance and outward normal of a rounded rectangle with continuous curvature corners
+// (a superellipse of exponent n). x = distance, yz = normal.
+float3 glass_squircle(float2 p, float2 half_size, float2 r_in, float n) {
+    float2 r = max(min(r_in, half_size), 0.001);
+    float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 q = abs(p) - (half_size - r);
+    float2 e = q - r;
+    float3 result = e.x > e.y ? float3(e.x, s.x, 0.0) : float3(e.y, 0.0, s.y);
+    if (q.x > 0.0 && q.y > 0.0) {
+        float2 u = abs(q / r);
+        float l = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);
+        float k = pow(l, 1.0 - n);
+        float2 g = float2(pow(u.x, n - 1.0), pow(u.y, n - 1.0)) * k / r;
+        float gl = max(length(g), 1e-5);
+        result = float3((l - 1.0) / gl, s * g / gl);
+    }
+    return result;
+}
+
+float glass_edge_aa(float d) {
+    return smoothstep(0.72, -0.72, d);
+}
+
+float glass_luma(float3 c) {
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+// Profile of a quarter circle bevel: 1 at the rim, falling steeply to 0 at the end of the curved part.
+float glass_bevel(float t) {
+    float u = 1.0 - saturate(t);
+    return 1.0 - sqrt(max(1.0 - u * u, 0.0));
+}
+
+// Displacement along the outward normal at `depth` pixels below the outline. `w` widens the curve for one colour.
+float glass_lens(BackdropGlass g, float depth, float side, float w) {
+    float wide = clamp(1.0 + 1.5 * w, 0.4, 3.0);
+    float d = g.outer_amount * glass_bevel(depth / max(g.outer_height, 0.5))
+        - g.inner_amount * lerp(1.0, side, g.tint.x) * glass_bevel(depth / max(g.inner_height * wide, 0.5));
+    if (g.pinch > 0.0) {
+        float h = sin(3.14159265 * saturate(depth / max(g.pinch_width, 1.0)));
+        d += g.pinch * (1.0 + 0.3 * w) * lerp(1.0, 1.0 - side, g.tint.x) * h * h;
+    }
+    return d;
+}
+
+float glass_gauss(float x) {
+    return exp(-x * x);
+}
+
+float3 glass_bicubic(float2 uv, float lod) {
+    float2 dim;
+    float levels;
+    t_sprite.GetDimensions(uint(lod), dim.x, dim.y, levels);
+    float2 x = uv * dim - 0.5;
+    float2 f = frac(x);
+    float2 i = floor(x);
+    float2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    float2 w3 = f * f * f / 6.0;
+    float2 w2 = 1.0 - w0 - w1 - w3;
+    float2 g0 = w0 + w1;
+    float2 g1 = w2 + w3;
+    float2 h0 = (i - 0.5 + w1 / g0) / dim;
+    float2 h1 = (i + 1.5 + w3 / g1) / dim;
+    float3 a = t_sprite.SampleLevel(s_sprite, float2(h0.x, h0.y), lod).rgb;
+    float3 b = t_sprite.SampleLevel(s_sprite, float2(h1.x, h0.y), lod).rgb;
+    float3 c = t_sprite.SampleLevel(s_sprite, float2(h0.x, h1.y), lod).rgb;
+    float3 d = t_sprite.SampleLevel(s_sprite, float2(h1.x, h1.y), lod).rgb;
+    return lerp(lerp(d, c, g0.x), lerp(b, a, g0.x), g0.y);
+}
+
+// The backdrop at pixel `p`, blurred by a radius of about `r` pixels.
+float3 glass_sample(BackdropGlass g, float2 p, float r) {
+    float2 q = clamp(p, 0.5, g.size - 0.5);
+    float2 uv = q / g.tex_size;
+    float3 result = t_sprite.SampleLevel(s_sprite, uv, 0.0).rgb;
+    if (r >= 0.35) {
+        float lod = clamp(log2(1.0 + r * 0.75), 0.0, 5.0);
+        float l0 = floor(lod);
+        float3 a = glass_bicubic(uv, l0);
+        result = a;
+        if (lod - l0 >= 0.02) {
+            float3 first = l0 < 0.5 ? t_sprite.SampleLevel(s_sprite, uv, 0.0).rgb : a;
+            result = lerp(first, glass_bicubic(uv, min(l0 + 1.0, 5.0)), lod - l0);
+        }
+    }
+    return result;
+}
+
+// One level only, for very soft lookups.
+float3 glass_sample_wide(BackdropGlass g, float2 p, float r) {
+    float2 q = clamp(p, 0.5, g.size - 0.5);
+    float lod = clamp(round(log2(1.0 + r * 0.75)), 0.0, 5.0);
+    return glass_bicubic(q / g.tex_size, lod);
+}
+
+float3 glass_vibrance(float3 c, float s) {
+    return max(lerp(glass_luma(c), c, s), 0.0);
+}
+
+// The glass at pixel `p`, premultiplied.
+float4 glass_shade(BackdropGlass g, float2 p) {
+    float3 f = glass_squircle(p - g.center, g.half_size, g.radius, g.power);
+    float d = f.x;
+    float2 n = f.yz / max(length(f.yz), 1e-4);
+    float cov = glass_edge_aa(d);
+
+    // Shadow, under the glass and tinted by the light that passed through it.
+    float4 under = float4(0.0, 0.0, 0.0, 0.0);
+    if (cov < 1.0 && g.shadow > 0.001) {
+        float ds = glass_squircle(p - float2(0.0, g.shadow_y) - g.center, g.half_size, g.radius, g.power).x;
+        float soft = 1.0 / (1.0 + exp(ds / (g.shadow_radius * 0.38)));
+        float contact = exp(-max(d, 0.0) / (1.2 * g.ppp)) * min(g.dark_edge, 0.3) * 0.30;
+        float a = saturate(g.shadow * soft + contact * g.opacity);
+        float3 rgb = float3(0.0, 0.0, 0.0);
+        if (g.shadow_tint > 0.0 && a > 0.004) {
+            // Light that crossed the body: from the middle, widely spread.
+            float2 q = p - n * (max(d, 0.0) + g.body_half * 0.95);
+            float spread_px = max(g.body_half * 1.6, 10.0 * g.ppp);
+            float3 bg = glass_vibrance(glass_sample_wide(g, lerp(q, g.origin, 0.55), spread_px), 2.4);
+            rgb = min(bg * bg * 1.05, 1.0) * g.shadow_tint;
+        }
+        under = float4(rgb * a, a);
+    }
+
+    float4 result = under;
+    if (cov > 0.0) {
+        float depth = max(-d, 0.0);
+        float op = g.opacity;
+
+        float cb = cos(g.light_bend);
+        float sb = sin(g.light_bend);
+        float2 light = float2(g.light.x * cb - g.light.y * sb, g.light.x * sb + g.light.y * cb);
+        float facing = dot(n, light);
+        float near_side = max(facing, 0.0);
+        float far_side = max(-facing, 0.0);
+
+        // Lens. Dispersion flips on the far side, where light leaves the body.
+        float even = lerp(1.0, -0.55, smoothstep(0.0, 0.5, far_side));
+        float dispersion = g.dispersion * even * (1.0 - g.tint.y);
+        float corner = g.dispersion * 2.0 * n.x * n.y * g.tint.y;
+        float2 base = g.origin + (p - g.origin) / max(g.magnify, 0.05);
+        float side = n.x * n.x * n.x * n.x;
+        float shift = glass_lens(g, depth, side, 0.0);
+        // How many backdrop pixels one screen pixel covers along the normal. Near the rim it grows fast.
+        float foot = abs(1.0 - glass_lens(g, depth + 0.5, side, 0.0) + glass_lens(g, max(depth - 0.5, 0.0), side, 0.0));
+        // The rim of real glass stays clearer than its body.
+        float blur = g.blur * lerp(0.45, 1.0, smoothstep(0.0, max(g.inner_height, 1.0), depth));
+
+        float3 c;
+        float spread = abs(shift * dispersion) + abs(corner) * 4.0 * step(depth, max(g.pinch_width, g.inner_height));
+        if (blur < 3.0 && (spread > 0.35 || foot > 1.3)) {
+            float3 sum = float3(0.0, 0.0, 0.0);
+            float3 wsum = float3(0.0, 0.0, 0.0);
+            float rr = max(blur < 1.2 ? 0.0 : blur, min(foot * 0.09, 2.0));
+            // Wide rainbows need more steps to stay smooth.
+            uint steps = abs(corner) > 0.1 ? 16u : 8u;
+            [loop]
+            for (uint i = 0u; i < steps; i++) {
+                float t = (float(i) + 0.5) / float(steps);
+                float sub = (float((i * 5u + 2u) % steps) + 0.5) / float(steps) - 0.5;
+                float3 w = max(1.0 - abs(t - float3(0.0, 0.5, 1.0)) * 1.9, 0.0);
+                float hue = 1.0 - 2.0 * t;
+                float k = glass_lens(g, max(depth + sub, 0.0), side, corner * hue) * (1.0 + dispersion * hue) - sub;
+                sum += glass_sample(g, base + n * k, rr) * w;
+                wsum += w;
+            }
+            c = sum / wsum;
+        } else {
+            blur = max(blur, min((foot - 1.0) * 0.4, 6.0));
+            if (spread > 0.35) {
+                c.r = glass_sample(g, base + n * shift * (1.0 + dispersion), blur).r;
+                c.g = glass_sample(g, base + n * shift, blur).g;
+                c.b = glass_sample(g, base + n * shift * (1.0 - dispersion), blur).b;
+            } else {
+                c = glass_sample(g, base + n * shift, blur);
+            }
+        }
+
+        // Light from the wider surroundings spills onto the edge.
+        if (g.light_spill > 0.0) {
+            float e = g.light_spill * (1.0 - 0.5 * g.tint.z) * exp(-depth / max(g.inner_height * 0.8, 1.0));
+            if (e > 0.008) {
+                float2 q = p + n * (g.inner_height * 0.8 + 6.0 * g.ppp);
+                c = lerp(c, glass_vibrance(glass_sample_wide(g, q, 14.0 * g.ppp), 1.5), e);
+            }
+        }
+
+        // Face: vibrancy, range compression, tint.
+        c = glass_vibrance(c, lerp(1.0, g.saturation, op));
+        float lum = glass_luma(c);
+        float lo = lerp(0.0, g.face_lo, op);
+        float hi = lerp(1.0, g.face_hi, op);
+        c = lo + c * (hi - lo);
+
+        float ta = g.tint_color.a * op;
+        if (ta > 0.0) {
+            float3 toned = g.tint_color.rgb * (0.86 + 0.26 * lum) + 0.05 * lum;
+            c = lerp(c, lerp(g.tint_color.rgb, toned, g.tint.w), ta);
+        }
+
+        // Directional light: a soft shade on the near side, focused light on the far side.
+        float body = max(min(g.body_half * 0.95, 34.0 * g.ppp), 1.0);
+        float e = 1.0 - smoothstep(0.0, body, depth);
+        c = c * (1.0 - g.inner_shadow * e * e * near_side * op);
+        c = lerp(c, 1.0, g.inner_glow * e * e * far_side * op);
+
+        // A dark line just inside the outline, in the colour of the whole body behind it.
+        float sd = -d;
+        float edge = glass_gauss(max(sd - 0.18 * g.ppp, 0.0) / max(0.40 * g.ppp, 0.7));
+        if (edge > 0.01 && g.dark_edge > 0.0) {
+            float2 q = lerp(p - n * g.body_half, g.origin, 0.8);
+            float3 body_c = glass_vibrance(glass_sample_wide(g, q, max(g.body_half * 0.85, 6.0 * g.ppp)), 10.0);
+            float k = g.dark_edge * edge * op * (1.0 - 0.92 * smoothstep(0.1, 0.8, far_side));
+            c = lerp(c, body_c * 0.5, k);
+        }
+        // Where the surface curves away: a shade darker on light glass, lighter on dark glass.
+        float band_w = max(min(g.inner_height * 0.55, g.body_half * 0.5), 2.0 * g.ppp);
+        float band = 1.0 - smoothstep(0.0, band_w, depth);
+        float3 toward = lerp(0.0, 1.0, g.tint.z);
+        c = lerp(c, toward, band * band * lerp(0.05, 0.0, g.tint.z) * op);
+
+        // The specular rim: a fine line that fades softly into the body.
+        float rw = max(g.rim_width, 0.9);
+        float line_part = glass_gauss((sd - rw * 0.55) / (rw * 0.68));
+        float soft = exp(-max(sd, 0.0) / (rw * 3.2));
+        float profile = 0.55 * line_part + 0.45 * soft * (1.0 - 0.5 * g.tint.z);
+        float halo = exp(-depth / max(2.0 * g.ppp, 0.8)) * min(g.inner_glow * 2.4, 0.6) * smoothstep(0.0, 0.5, far_side);
+        float dir = (1.0 - 0.9 * g.dark_edge) * pow(near_side, 1.6) + pow(far_side, 1.2);
+        float key = g.rim_base + (1.0 - g.rim_base) * min(dir, 1.0);
+        float3 rim_rgb = lerp(1.0, min(glass_vibrance(c, 1.4) * 1.5 + 0.15, 1.0), 0.25);
+        float rim_a = saturate(g.rim * (key * profile + dir * halo)) * op;
+        c = lerp(c, rim_rgb, rim_a);
+
+        float fade = smoothstep(0.0, 0.25, op);
+        float a = cov * fade;
+        result = float4(saturate(c) * a, a) + under * (1.0 - a);
+    }
+    return result;
+}
+
+float4 backdrop_glass_fragment(BackdropGlassVertexOutput input): SV_Target {
+    BackdropGlass g = backdrop_glasses[input.glass_id];
+    float2 p = input.position.xy;
+    if (p.x < g.clip.x || p.y < g.clip.y || p.x > g.clip.z || p.y > g.clip.w) {
+        discard;
+    }
+    float4 c = glass_shade(g, p);
+    return float4(c.a > 0.0 ? c.rgb / c.a : 0.0, c.a);
 }

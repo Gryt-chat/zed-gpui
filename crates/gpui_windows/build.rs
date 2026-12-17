@@ -41,6 +41,8 @@ mod shader_compilation {
             "subpixel_sprite",
             "polychrome_sprite",
             "backdrop_blur",
+            "backdrop_tent",
+            "backdrop_glass",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

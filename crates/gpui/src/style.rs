@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `backdrop_glass`.
 use std::{
     hash::{Hash, Hasher},
     iter, mem,
@@ -303,6 +304,9 @@ pub struct Style {
 
     /// `backdrop-filter: blur()`: what is painted behind this element, blurred by this radius.
     pub backdrop_blur: Option<Pixels>,
+
+    /// Glass over what is painted behind this element. Takes the place of `backdrop_blur`.
+    pub backdrop_glass: Option<crate::BackdropGlass>,
 
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
@@ -738,7 +742,9 @@ impl Style {
             .clamp_radii_for_quad_size(bounds.size);
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
-        if let Some(radius) = self.backdrop_blur {
+        if let Some(glass) = self.backdrop_glass {
+            window.paint_backdrop_glass(bounds, corner_radii, glass);
+        } else if let Some(radius) = self.backdrop_blur {
             window.paint_backdrop_blur(bounds, corner_radii, radius);
         }
 
@@ -839,6 +845,7 @@ impl Default for Style {
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
             backdrop_blur: None,
+            backdrop_glass: None,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

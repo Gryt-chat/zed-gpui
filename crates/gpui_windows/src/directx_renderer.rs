@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
 // Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop glass, ported from rust-glass.
 use std::{
     slice,
     sync::{Arc, OnceLock},
@@ -112,6 +113,10 @@ struct BackdropTargets {
     frame_copy_srv: Option<ID3D11ShaderResourceView>,
     scratch_rtv: Option<ID3D11RenderTargetView>,
     levels: u32,
+    /// One view per mip of `frame_copy`, for glass, which fills the chain with its own tent filter.
+    mip_rtvs: Vec<Option<ID3D11RenderTargetView>>,
+    mip_srvs: Vec<Option<ID3D11ShaderResourceView>>,
+    clamp_sampler: Option<ID3D11SamplerState>,
 }
 
 /// The smallest blur that leaves the full-size frame. Under it the blur is the plain two passes.
@@ -151,6 +156,8 @@ struct DirectXRenderPipelines {
     /// A backdrop blur's first pass, written over the scratch texture, and its second, blended into the frame.
     backdrop_blur_across: PipelineState<BackdropBlurParams>,
     backdrop_blur_down: PipelineState<BackdropBlurParams>,
+    backdrop_tent: PipelineState<BackdropTentParams>,
+    backdrop_glass: PipelineState<BackdropGlassParams>,
 }
 
 struct DirectXGlobalElements {
@@ -807,6 +814,88 @@ impl DirectXRenderer {
     /// Copies the blurred rect out of the frame and shrinks it to the mip where sigma is 2 to 4 texels.
     /// Blurs that along x into the path scratch texture, then along y back into the frame, scaling up.
     fn draw_backdrop_blurs(&mut self, blurs: &[BackdropBlur]) -> Result<()> {
+        for blur in blurs {
+            match blur.glass {
+                Some(glass) => self.draw_backdrop_glass(blur, &glass)?,
+                None => self.draw_backdrop_blur(blur)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_backdrop_glass(&mut self, blur: &BackdropBlur, glass: &BackdropGlass) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let targets = resources.backdrop_targets(&devices.device)?;
+        let (frame_copy, full_srv, levels) = (targets.frame_copy.clone(), targets.frame_copy_srv.clone(), targets.levels);
+        let (mip_rtvs, mip_srvs, clamp) = (targets.mip_rtvs.clone(), targets.mip_srvs.clone(), targets.clamp_sampler.clone());
+        let frame = resources.render_target.as_ref().context("render target missing")?;
+        let (width, height) = (resources.viewport.Width, resources.viewport.Height);
+        let params = backdrop_glass_params(blur, glass, [width, height]);
+        if params.clip[2] <= params.clip[0] || params.clip[3] <= params.clip[1] {
+            return Ok(());
+        }
+        let (lod, reach) = backdrop_glass_reach(&params, levels);
+        // The capture is aligned to the softest mip, so each level's texels cover whole texels of the one above.
+        let align = (1u32 << lod) as f32;
+        let b = blur.bounds;
+        let x0 = (((b.origin.x.0 - reach) / align).floor() * align).max(0.) as u32;
+        let y0 = (((b.origin.y.0 - reach) / align).floor() * align).max(0.) as u32;
+        let x1 = (((b.origin.x.0 + b.size.width.0 + reach) / align).ceil() * align).min(width) as u32;
+        let y1 = (((b.origin.y.0 + b.size.height.0 + reach) / align).ceil() * align).min(height) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let context = &devices.device_context;
+        let copy = D3D11_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
+        unsafe {
+            context.VSSetShaderResources(0, Some(&[None]));
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.CopySubresourceRegion(&frame_copy, 0, x0, y0, 0, frame, 0, Some(&copy));
+            context.PSSetSamplers(0, Some(slice::from_ref(&clamp)));
+        }
+        let mip_size = |level: u32| [((width as u32) >> level).max(1) as f32, ((height as u32) >> level).max(1) as f32];
+        for level in 1..=lod {
+            let target = mip_size(level);
+            let (lx0, ly0) = ((x0 >> level) as f32, (y0 >> level) as f32);
+            let (lx1, ly1) = (((x1 + (1 << level) - 1) >> level) as f32, ((y1 + (1 << level) - 1) >> level) as f32);
+            let tent = BackdropTentParams {
+                rect: [lx0, ly0, lx1.min(target[0]) - lx0, ly1.min(target[1]) - ly0],
+                target_size: target,
+                source_size: mip_size(level - 1),
+            };
+            unsafe {
+                context.PSSetShaderResources(0, Some(&[None]));
+                context.OMSetRenderTargets(Some(slice::from_ref(&mip_rtvs[level as usize])), None);
+                context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: 0.,
+                    TopLeftY: 0.,
+                    Width: target[0],
+                    Height: target[1],
+                    MinDepth: 0.,
+                    MaxDepth: 1.,
+                }]));
+                context.PSSetShaderResources(0, Some(slice::from_ref(&mip_srvs[level as usize - 1])));
+            }
+            self.pipelines.backdrop_tent.update_buffer(&devices.device, context, &[tent])?;
+            self.pipelines.backdrop_tent.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+        }
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            context.PSSetShaderResources(0, Some(slice::from_ref(&full_srv)));
+        }
+        self.pipelines.backdrop_glass.update_buffer(&devices.device, context, &[params])?;
+        self.pipelines.backdrop_glass.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+        }
+        Ok(())
+    }
+
+    fn draw_backdrop_blur(&mut self, blur: &BackdropBlur) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
         let (frame_copy, frame_copy_srv, scratch_rtv, levels) = {
@@ -820,10 +909,10 @@ impl DirectXRenderer {
             size: size(ScaledPixels(width), ScaledPixels(height)),
         };
         let context = &devices.device_context;
-        for blur in blurs {
+        {
             let rect = blur.bounds.intersect(&blur.content_mask.bounds).intersect(&viewport);
             if rect.is_empty() {
-                continue;
+                return Ok(());
             }
             let level = backdrop_level(blur.sigma.0, levels);
             let scale = (1u32 << level) as f32;
@@ -1193,7 +1282,44 @@ impl DirectXResources {
             let (frame_copy, frame_copy_srv) = create_backdrop_texture(device, width, height, levels)?;
             let mut scratch_rtv = None;
             unsafe { device.CreateRenderTargetView(&self.path_intermediate_texture, None, Some(&mut scratch_rtv))? };
-            self.backdrop = Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv, levels });
+            let (mut mip_rtvs, mut mip_srvs) = (Vec::new(), Vec::new());
+            for level in 0..levels {
+                let rtv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: RENDER_TARGET_FORMAT,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: level } },
+                };
+                let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: RENDER_TARGET_FORMAT,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: level, MipLevels: 1 },
+                    },
+                };
+                let (mut rtv, mut srv) = (None, None);
+                unsafe {
+                    device.CreateRenderTargetView(&frame_copy, Some(&rtv_desc), Some(&mut rtv))?;
+                    device.CreateShaderResourceView(&frame_copy, Some(&srv_desc), Some(&mut srv))?;
+                }
+                mip_rtvs.push(rtv);
+                mip_srvs.push(srv);
+            }
+            let clamp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut clamp_sampler = None;
+            unsafe { device.CreateSamplerState(&clamp_desc, Some(&mut clamp_sampler))? };
+            self.backdrop =
+                Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv, levels, mip_rtvs, mip_srvs, clamp_sampler });
         }
         Ok(self.backdrop.as_ref().unwrap())
     }
@@ -1285,6 +1411,20 @@ impl DirectXRenderPipelines {
             poly_sprites,
             backdrop_blur_across,
             backdrop_blur_down,
+            backdrop_tent: PipelineState::new(
+                device,
+                "backdrop_tent_pipeline",
+                ShaderModule::BackdropTent,
+                1,
+                create_blend_state_for_overwrite(device)?,
+            )?,
+            backdrop_glass: PipelineState::new(
+                device,
+                "backdrop_glass_pipeline",
+                ShaderModule::BackdropGlass,
+                1,
+                create_blend_state(device)?,
+            )?,
         })
     }
 }
@@ -1574,6 +1714,148 @@ struct BackdropBlurParams {
     opacity: f32,
     scale: f32,
     small_rect: Bounds<ScaledPixels>,
+}
+
+/// `BackdropTent` in shaders.hlsl, field for field.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BackdropTentParams {
+    rect: [f32; 4],
+    target_size: [f32; 2],
+    source_size: [f32; 2],
+}
+
+/// `BackdropGlass` in shaders.hlsl, field for field. Lengths are device pixels.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct BackdropGlassParams {
+    bounds: [f32; 4],
+    clip: [f32; 4],
+    center: [f32; 2],
+    half_size: [f32; 2],
+    radius: [f32; 2],
+    power: f32,
+    body_half: f32,
+    tint: [f32; 4],
+    tint_color: [f32; 4],
+    inner_amount: f32,
+    inner_height: f32,
+    outer_amount: f32,
+    outer_height: f32,
+    dispersion: f32,
+    blur: f32,
+    magnify: f32,
+    opacity: f32,
+    face_lo: f32,
+    face_hi: f32,
+    saturation: f32,
+    light_bend: f32,
+    rim: f32,
+    rim_width: f32,
+    dark_edge: f32,
+    light_spill: f32,
+    inner_glow: f32,
+    inner_shadow: f32,
+    rim_base: f32,
+    pinch: f32,
+    pinch_width: f32,
+    origin: [f32; 2],
+    shadow: f32,
+    shadow_radius: f32,
+    shadow_y: f32,
+    shadow_tint: f32,
+    size: [f32; 2],
+    tex_size: [f32; 2],
+    light: [f32; 2],
+    ppp: f32,
+    pad: f32,
+}
+
+/// The parameters rust-glass's `Painter::glass` derives from a material, for one plain rounded rectangle.
+fn backdrop_glass_params(blur: &BackdropBlur, m: &BackdropGlass, viewport: [f32; 2]) -> BackdropGlassParams {
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let s = blur.scale_factor.max(0.01);
+    let b = blur.bounds;
+    let (w, h) = (b.size.width.0.max(0.5), b.size.height.0.max(0.5));
+    let presence = blur.opacity;
+    let corner = blur.corner_radii;
+    let r = corner.top_left.0.max(corner.top_right.0).max(corner.bottom_right.0).max(corner.bottom_left.0) / s;
+    let half = w.min(h) * 0.5 / s;
+    // Continuous corners: a superellipse of extent 1.35r and exponent 2.83 touches the circle on the diagonal.
+    let want = r * 1.35;
+    let room = ((half - r).max(0.) / (want - r).max(0.01)).clamp(0., 1.);
+    let radius = lerp(r.min(half), want, room).max(0.01) * s;
+    let k = (half * 0.98 / m.depth.max(0.1)).min(1.);
+    let refraction = m.refraction * k.max(0.35) * presence;
+    let d = m.darkness;
+    let grow = (m.shadow_radius * 2. + m.shadow_y.abs() + 3.) * s;
+    let tint = m.tint.map(|c| Rgba::from(c)).map_or([1., 1., 1., 0.], |c| [c.r, c.g, c.b, c.a]);
+    let clip = blur.content_mask.bounds;
+    BackdropGlassParams {
+        bounds: [b.origin.x.0 - grow, b.origin.y.0 - grow, b.origin.x.0 + w + grow, b.origin.y.0 + h + grow],
+        clip: [
+            clip.origin.x.0.max(0.),
+            clip.origin.y.0.max(0.),
+            (clip.origin.x.0 + clip.size.width.0).min(viewport[0]),
+            (clip.origin.y.0 + clip.size.height.0).min(viewport[1]),
+        ],
+        center: [b.origin.x.0 + w * 0.5, b.origin.y.0 + h * 0.5],
+        half_size: [w * 0.5, h * 0.5],
+        radius: [radius, radius],
+        power: lerp(2., 2.83, room),
+        body_half: w.min(h) * 0.5,
+        tint: [m.sideways, m.corner_dispersion, d, m.tint_follow],
+        tint_color: tint,
+        inner_amount: refraction * s,
+        inner_height: m.depth * k * s,
+        outer_amount: m.outer_refraction * k * presence * s,
+        outer_height: m.outer_depth * k * s,
+        dispersion: m.dispersion,
+        blur: m.blur * s * presence.sqrt(),
+        magnify: lerp(1., m.magnify, presence),
+        opacity: presence,
+        face_lo: lerp(m.light_range.0, m.dark_range.0, d),
+        face_hi: lerp(m.light_range.1, m.dark_range.1, d),
+        saturation: m.saturation,
+        light_bend: 0.,
+        rim: (m.rim * lerp(1., 0.72, d)).min(1.),
+        rim_width: m.rim_width * s.max(1.),
+        dark_edge: m.dark_edge.min(0.9),
+        light_spill: m.light_spill * presence,
+        inner_glow: m.inner_glow * lerp(1., 0.6, d),
+        inner_shadow: m.inner_shadow,
+        rim_base: m.rim_base,
+        pinch: m.pinch * k * presence * s,
+        pinch_width: m.pinch_width * k * s,
+        origin: [b.origin.x.0 + w * 0.5, b.origin.y.0 + h * 0.5],
+        shadow: m.shadow.min(0.6) * presence,
+        shadow_radius: m.shadow_radius * s,
+        shadow_y: m.shadow_y * s,
+        shadow_tint: m.shadow_tint,
+        size: viewport,
+        tex_size: viewport,
+        light: [0., -1.],
+        ppp: s,
+        pad: 0.,
+    }
+}
+
+/// The mip a glass reads its softest lookups from, and how far round its body it reads the backdrop.
+fn backdrop_glass_reach(g: &BackdropGlassParams, levels: u32) -> (u32, f32) {
+    let (half, ppp) = (g.body_half, g.ppp);
+    let mut r = g.blur;
+    if g.light_spill > 0. {
+        r = r.max(14. * ppp);
+    }
+    if g.shadow > 0. && g.shadow_tint > 0. {
+        r = r.max((half * 1.6).max(10. * ppp));
+    }
+    if g.dark_edge > 0. {
+        r = r.max((half * 0.85).max(6. * ppp));
+    }
+    let lod = ((1. + r * 0.75).log2().ceil().max(0.) as u32).min(levels.saturating_sub(1)).min(5);
+    let bend = (g.outer_amount + g.inner_amount + 1.6 * g.pinch) * (1. + g.dispersion.abs());
+    (lod, 4. * (1u32 << lod) as f32 + g.inner_height * 0.8 + bend + 6. * ppp)
 }
 
 impl Drop for DirectXRenderer {
@@ -2067,6 +2349,8 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         BackdropBlur,
+        BackdropTent,
+        BackdropGlass,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2143,6 +2427,14 @@ pub(crate) mod shader_resources {
                 ShaderModule::BackdropBlur => match target {
                     ShaderTarget::Vertex => BACKDROP_BLUR_VERTEX_BYTES,
                     ShaderTarget::Fragment => BACKDROP_BLUR_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropTent => match target {
+                    ShaderTarget::Vertex => BACKDROP_TENT_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_TENT_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropGlass => match target {
+                    ShaderTarget::Vertex => BACKDROP_GLASS_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_GLASS_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -2225,6 +2517,8 @@ pub(crate) mod shader_resources {
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::BackdropBlur => "backdrop_blur",
+                ShaderModule::BackdropTent => "backdrop_tent",
+                ShaderModule::BackdropGlass => "backdrop_glass",
             }
         }
     }
