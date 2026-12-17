@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
-// Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large,
+// and bent, split and lit near their edge.
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1292,6 +1293,11 @@ struct BackdropBlurParams {
   float opacity;
   float scale;
   Bounds_ScaledPixels small_rect;
+  float refraction;
+  float lens_width;
+  float rim;
+  float rim_width;
+  float dispersion;
 };
 
 struct BackdropBlurVertexOutput {
@@ -1311,18 +1317,13 @@ vertex BackdropBlurVertexOutput backdrop_blur_vertex(
   return out;
 }
 
-fragment float4 backdrop_blur_fragment(
-    BackdropBlurVertexOutput input [[stage_in]],
-    constant BackdropBlurParams *params [[buffer(0)]],
-    texture2d<float> source [[texture(0)]]) {
+float4 backdrop_blur_line(constant BackdropBlurParams *params, texture2d<float> source,
+                          bool across, float2 center) {
   constexpr sampler linear(mag_filter::linear, min_filter::linear,
                            address::clamp_to_edge, coord::pixel);
-  // A negative opacity is the first pass, into scratch.
-  bool across = params->opacity < 0.;
   // Samples stay inside the element, as CSS takes the backdrop at its edge rather than past it.
   float2 lo = float2(params->small_rect.origin.x, params->small_rect.origin.y) + 0.5;
   float2 hi = lo + float2(params->small_rect.size.width, params->small_rect.size.height) - 1.;
-  float2 center = across ? input.position.xy : input.position.xy / params->scale;
   uint level = uint(round(log2(params->scale)));
   float sigma = max(params->sigma, 0.5);
   int reach = int(ceil(sigma * 3.));
@@ -1334,10 +1335,41 @@ fragment float4 backdrop_blur_fragment(
     sum += (across ? source.read(uint2(floor(at)), level) : source.sample(linear, at)) * weight;
     total += weight;
   }
-  float4 color = sum / total;
-  if (across) {
-    return float4(color.rgb, 1.);
+  return sum / total;
+}
+
+fragment float4 backdrop_blur_fragment(
+    BackdropBlurVertexOutput input [[stage_in]],
+    constant BackdropBlurParams *params [[buffer(0)]],
+    texture2d<float> source [[texture(0)]]) {
+  // A negative opacity is the first pass, into scratch.
+  if (params->opacity < 0.) {
+    return float4(backdrop_blur_line(params, source, true, input.position.xy).rgb, 1.);
   }
-  float distance = quad_sdf(input.position.xy, params->bounds, params->corner_radii);
-  return float4(color.rgb, params->opacity * saturate(0.5 - distance));
+  float2 position = input.position.xy;
+  float2 center = position / params->scale;
+  float3 color = backdrop_blur_line(params, source, false, center).rgb;
+  float distance = quad_sdf(position, params->bounds, params->corner_radii);
+  if (-distance < max(params->lens_width, params->rim_width)) {
+    float2 step_x = float2(0.5, 0.);
+    float2 step_y = float2(0., 0.5);
+    float2 slope = float2(
+        quad_sdf(position + step_x, params->bounds, params->corner_radii) - quad_sdf(position - step_x, params->bounds, params->corner_radii),
+        quad_sdf(position + step_y, params->bounds, params->corner_radii) - quad_sdf(position - step_y, params->bounds, params->corner_radii));
+    float2 outward = slope / max(length(slope), 0.0001);
+    float bend = 1. - saturate(-distance / max(params->lens_width, 0.0001));
+    float2 shift = -outward * params->refraction * bend * bend / params->scale;
+    if (any(shift != 0.)) {
+      color = backdrop_blur_line(params, source, false, center + shift).rgb;
+      if (params->dispersion > 0.) {
+        color.r = backdrop_blur_line(params, source, false, center + shift * (1. + params->dispersion)).r;
+        color.b = backdrop_blur_line(params, source, false, center + shift * (1. - params->dispersion)).b;
+      }
+    }
+    // Light from above and a little left, catching the top and bottom edges most.
+    float facing = 0.35 + 0.65 * abs(dot(outward, normalize(float2(-0.4, -1.))));
+    float edge = 1. - saturate(-distance / max(params->rim_width, 0.0001));
+    color = saturate(color + params->rim * edge * facing);
+  }
+  return float4(color, params->opacity * saturate(0.5 - distance));
 }

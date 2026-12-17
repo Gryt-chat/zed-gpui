@@ -966,6 +966,14 @@ pub struct BackdropBlur {
     pub sigma: ScaledPixels,
     /// The element's opacity: the blurred backdrop is mixed over the sharp one by it.
     pub opacity: f32,
+    /// How far in the backdrop is read from at the edge, and how far in that bending reaches.
+    pub refraction: ScaledPixels,
+    pub lens_width: ScaledPixels,
+    /// The edge light's strength, 0 to 1, and its width.
+    pub rim: f32,
+    pub rim_width: ScaledPixels,
+    /// How far red and blue part from green, as a share of the refraction.
+    pub dispersion: f32,
 }
 
 impl From<BackdropBlur> for Primitive {

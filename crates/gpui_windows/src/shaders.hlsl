@@ -1,4 +1,5 @@
-// Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large,
+// and bent, split and lit near their edge.
 #include "alpha_correction.hlsl"
 
 cbuffer GlobalParams: register(b0) {
@@ -1285,6 +1286,11 @@ struct BackdropBlur {
     float opacity;
     float scale;
     Bounds small_rect;
+    float refraction;
+    float lens_width;
+    float rim;
+    float rim_width;
+    float dispersion;
 };
 
 struct BackdropBlurVertexOutput {
@@ -1302,14 +1308,10 @@ BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint 
     return output;
 }
 
-float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
-    BackdropBlur blur = backdrop_blurs[input.blur_id];
-    // A negative opacity is the first pass, into scratch.
-    bool across = blur.opacity < 0.0;
+float4 backdrop_blur_line(BackdropBlur blur, bool across, float2 center) {
     // Samples stay inside the element, as CSS takes the backdrop at its edge rather than past it.
     float2 lo = blur.small_rect.origin + 0.5;
     float2 hi = lo + blur.small_rect.size - 1.0;
-    float2 center = across ? input.position.xy : input.position.xy / blur.scale;
     uint level = uint(round(log2(blur.scale)));
     float2 scratch_size;
     t_sprite.GetDimensions(scratch_size.x, scratch_size.y);
@@ -1324,10 +1326,39 @@ float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
         sum += (across ? t_sprite.Load(int3(int2(floor(at)), level)) : t_sprite.SampleLevel(s_sprite, at / scratch_size, 0.0)) * weight;
         total += weight;
     }
-    float4 color = sum / total;
-    if (across) {
-        return float4(color.rgb, 1.0);
+    return sum / total;
+}
+
+float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
+    BackdropBlur blur = backdrop_blurs[input.blur_id];
+    // A negative opacity is the first pass, into scratch.
+    if (blur.opacity < 0.0) {
+        return float4(backdrop_blur_line(blur, true, input.position.xy).rgb, 1.0);
     }
-    float distance = quad_sdf(input.position.xy, blur.bounds, blur.corner_radii);
-    return float4(color.rgb, blur.opacity * saturate(0.5 - distance));
+    float2 position = input.position.xy;
+    float2 center = position / blur.scale;
+    float3 color = backdrop_blur_line(blur, false, center).rgb;
+    float distance = quad_sdf(position, blur.bounds, blur.corner_radii);
+    if (-distance < max(blur.lens_width, blur.rim_width)) {
+        float2 step_x = float2(0.5, 0.0);
+        float2 step_y = float2(0.0, 0.5);
+        float2 slope = float2(
+            quad_sdf(position + step_x, blur.bounds, blur.corner_radii) - quad_sdf(position - step_x, blur.bounds, blur.corner_radii),
+            quad_sdf(position + step_y, blur.bounds, blur.corner_radii) - quad_sdf(position - step_y, blur.bounds, blur.corner_radii));
+        float2 outward = slope / max(length(slope), 0.0001);
+        float bend = 1.0 - saturate(-distance / max(blur.lens_width, 0.0001));
+        float2 shift = -outward * blur.refraction * bend * bend / blur.scale;
+        if (any(shift != 0.0)) {
+            color = backdrop_blur_line(blur, false, center + shift).rgb;
+            if (blur.dispersion > 0.0) {
+                color.r = backdrop_blur_line(blur, false, center + shift * (1.0 + blur.dispersion)).r;
+                color.b = backdrop_blur_line(blur, false, center + shift * (1.0 - blur.dispersion)).b;
+            }
+        }
+        // Light from above and a little left, catching the top and bottom edges most.
+        float facing = 0.35 + 0.65 * abs(dot(outward, normalize(float2(-0.4, -1.0))));
+        float edge = 1.0 - saturate(-distance / max(blur.rim_width, 0.0001));
+        color = saturate(color + blur.rim * edge * facing);
+    }
+    return float4(color, blur.opacity * saturate(0.5 - distance));
 }

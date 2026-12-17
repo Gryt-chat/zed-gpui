@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `paint_backdrop_glass`.
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 // Changed by Gryt-chat in 2026: `with_element_scale`.
 // Changed by Gryt-chat in 2026: `paint_image` draws from a halved copy when the picture is drawn small.
@@ -5002,18 +5003,36 @@ impl Window {
     /// Blurs what is already painted under `bounds`, as CSS's `backdrop-filter: blur(radius)` does.
     /// Paint it before the element's own background, which then sits on the blurred backdrop.
     pub fn paint_backdrop_blur(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, radius: Pixels) {
+        self.paint_backdrop_glass(bounds, corner_radii, radius, None);
+    }
+
+    /// A backdrop blur that also bends, splits and lights the backdrop near the edge.
+    pub fn paint_backdrop_glass(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+        lens: Option<crate::BackdropLens>,
+    ) {
         self.invalidator.debug_assert_paint();
         let opacity = self.element_opacity();
-        if radius <= px(0.) || opacity <= 0. {
+        let lens = lens.unwrap_or_default();
+        if (radius <= px(0.) && lens == crate::BackdropLens::default()) || opacity <= 0. {
             return;
         }
+        let scale = self.scale_factor();
         let blur = crate::BackdropBlur {
             order: 0,
             bounds: self.snap_bounds(bounds),
             content_mask: self.snapped_content_mask(),
-            corner_radii: corner_radii.scale(self.scale_factor()),
-            sigma: radius.scale(self.scale_factor()),
+            corner_radii: corner_radii.scale(scale),
+            sigma: radius.scale(scale),
             opacity,
+            refraction: lens.refraction.scale(scale),
+            lens_width: lens.width.scale(scale),
+            rim: lens.rim.clamp(0., 1.),
+            rim_width: if lens.rim > 0. { px(1.5).scale(scale) } else { ScaledPixels(0.) },
+            dispersion: lens.dispersion.max(0.),
         };
         self.next_frame.scene.insert_primitive(blur);
     }

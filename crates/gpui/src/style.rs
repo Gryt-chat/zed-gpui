@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `backdrop_blur` and `backdrop_lens`.
 use std::{
     hash::{Hash, Hasher},
     iter, mem,
@@ -304,6 +305,9 @@ pub struct Style {
     /// `backdrop-filter: blur()`: what is painted behind this element, blurred by this radius.
     pub backdrop_blur: Option<Pixels>,
 
+    /// Bends, splits and lights the blurred backdrop near the element's edge, as glass does. Needs `backdrop_blur`.
+    pub backdrop_lens: Option<BackdropLens>,
+
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
@@ -345,6 +349,19 @@ pub enum Visibility {
     Visible,
     /// The element should not be drawn, but should still take up space in the layout.
     Hidden,
+}
+
+/// How a blurred backdrop bends near its element's edge. Each part is off at zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackdropLens {
+    /// How far in the backdrop is read from at the very edge.
+    pub refraction: Pixels,
+    /// How far in from the edge the bending reaches.
+    pub width: Pixels,
+    /// How bright the light along the edge is, from 0 to 1.
+    pub rim: f32,
+    /// How far red and blue part from green, as a share of the refraction.
+    pub dispersion: f32,
 }
 
 /// The possible values of the box-shadow property
@@ -739,7 +756,7 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
         if let Some(radius) = self.backdrop_blur {
-            window.paint_backdrop_blur(bounds, corner_radii, radius);
+            window.paint_backdrop_glass(bounds, corner_radii, radius, self.backdrop_lens);
         }
 
         let background_color = self.background.as_ref().and_then(Fill::color);
@@ -839,6 +856,7 @@ impl Default for Style {
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
             backdrop_blur: None,
+            backdrop_lens: None,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

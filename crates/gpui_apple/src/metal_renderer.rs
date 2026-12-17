@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
-// Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large,
+// and can bend near their edge.
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -1054,6 +1055,11 @@ impl MetalRenderer {
             opacity,
             scale,
             small_rect: small,
+            refraction: blur.refraction.0,
+            lens_width: blur.lens_width.0,
+            rim: blur.rim,
+            rim_width: blur.rim_width.0,
+            dispersion: blur.dispersion,
         };
         for (target, source, params) in [
             (&*scratch, &*source, params(small, [1., 0.], -1.)),
@@ -1684,6 +1690,11 @@ struct BackdropBlurParams {
     opacity: f32,
     scale: f32,
     small_rect: Bounds<ScaledPixels>,
+    refraction: f32,
+    lens_width: f32,
+    rim: f32,
+    rim_width: f32,
+    dispersion: f32,
 }
 
 /// The smallest blur that leaves the full-size frame. Under it the blur is the plain two passes.

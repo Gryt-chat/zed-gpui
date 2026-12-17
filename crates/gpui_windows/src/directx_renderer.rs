@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
-// Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large,
+// and can bend near their edge.
 use std::{
     slice,
     sync::{Arc, OnceLock},
@@ -847,6 +848,11 @@ impl DirectXRenderer {
                 opacity,
                 scale,
                 small_rect: small,
+                refraction: blur.refraction.0,
+                lens_width: blur.lens_width.0,
+                rim: blur.rim,
+                rim_width: blur.rim_width.0,
+                dispersion: blur.dispersion,
             };
             // The scratch was last a path sprite's texture, in both stages; it can't be a target while bound.
             unsafe {
@@ -1574,6 +1580,11 @@ struct BackdropBlurParams {
     opacity: f32,
     scale: f32,
     small_rect: Bounds<ScaledPixels>,
+    refraction: f32,
+    lens_width: f32,
+    rim: f32,
+    rim_width: f32,
+    dispersion: f32,
 }
 
 impl Drop for DirectXRenderer {

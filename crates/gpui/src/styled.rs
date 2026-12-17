@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `backdrop_blur` and `backdrop_lens`.
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
@@ -753,6 +754,12 @@ pub trait Styled: Sized {
     /// Blurs what is painted behind this element, as CSS's `backdrop-filter: blur(radius)`.
     fn backdrop_blur(mut self, radius: crate::Pixels) -> Self {
         self.style().backdrop_blur = Some(radius);
+        self
+    }
+
+    /// Bends, splits and lights the blurred backdrop near the edge, as glass does. Needs `backdrop_blur`.
+    fn backdrop_lens(mut self, lens: crate::BackdropLens) -> Self {
+        self.style().backdrop_lens = Some(lens);
         self
     }
 
