@@ -74,6 +74,7 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    gpu_timer: Option<GpuTimer>,
 }
 
 /// Direct3D objects
@@ -260,6 +261,7 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            gpu_timer: None,
         })
     }
 
@@ -423,6 +425,14 @@ impl DirectXRenderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         self.underlays_seen.clear();
+        if self.gpu_timer.is_none() {
+            if let (Some(path), Some(devices)) = (std::env::var_os("GPUI_GPU_TIMING"), self.devices.as_ref()) {
+                self.gpu_timer = GpuTimer::new(&devices.device, path.as_ref()).log_err();
+            }
+        }
+        if let (Some(timer), Some(devices)) = (self.gpu_timer.as_mut(), self.devices.as_ref()) {
+            timer.begin(&devices.device_context);
+        }
         self.pre_draw(&match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
@@ -457,7 +467,18 @@ impl DirectXRenderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                PrimitiveBatch::BackdropBlurs(range) => self.draw_backdrop_blurs(&scene.backdrop_blurs[range]),
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    let context = self.devices.as_ref().map(|d| d.device_context.clone());
+                    if let (Some(timer), Some(context)) = (self.gpu_timer.as_mut(), context.as_ref()) {
+                        timer.mark(context);
+                    }
+                    let result = self.draw_backdrop_blurs(&scene.backdrop_blurs[range.clone()]);
+                    if let (Some(timer), Some(context)) = (self.gpu_timer.as_mut(), context.as_ref()) {
+                        timer.mark(context);
+                        timer.blurs += range.len();
+                    }
+                    result
+                }
             }
             .with_context(|| {
                 format!(
@@ -475,6 +496,9 @@ impl DirectXRenderer {
             })?;
         }
         self.drop_unseen_underlays();
+        if let (Some(timer), Some(devices)) = (self.gpu_timer.as_mut(), self.devices.as_ref()) {
+            timer.end(&devices.device_context);
+        }
         Ok(())
     }
 
@@ -2421,5 +2445,118 @@ mod dxgi {
             (number >> 16) & 0xFFFF,
             number & 0xFFFF
         ))
+    }
+}
+
+/// Test only: with GPUI_GPU_TIMING=<file>, appends "frame_us backdrop_us blurs" per frame, measured by GPU timestamps.
+struct GpuTimer {
+    slots: Vec<TimerSlot>,
+    next: usize,
+    active: bool,
+    blurs: usize,
+    out: std::fs::File,
+}
+
+struct TimerSlot {
+    disjoint: ID3D11Query,
+    marks: Vec<ID3D11Query>,
+    used: usize,
+    blurs: usize,
+    pending: bool,
+}
+
+const TIMER_MARKS: usize = 2 + 2 * 8;
+
+impl GpuTimer {
+    fn new(device: &ID3D11Device, path: &std::path::Path) -> Result<Self> {
+        let query = |kind| -> Result<ID3D11Query> {
+            let mut q = None;
+            unsafe { device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut q))? };
+            q.context("no query")
+        };
+        let mut slots = Vec::new();
+        for _ in 0..6 {
+            let marks = (0..TIMER_MARKS).map(|_| query(D3D11_QUERY_TIMESTAMP)).collect::<Result<_>>()?;
+            slots.push(TimerSlot { disjoint: query(D3D11_QUERY_TIMESTAMP_DISJOINT)?, marks, used: 0, blurs: 0, pending: false });
+        }
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self { slots, next: 0, active: false, blurs: 0, out })
+    }
+
+    fn get<T: Default>(context: &ID3D11DeviceContext, query: &ID3D11Query) -> Option<T> {
+        let mut value = T::default();
+        let hr = unsafe {
+            (Interface::vtable(context).GetData)(
+                Interface::as_raw(context),
+                query.as_raw(),
+                &mut value as *mut T as *mut _,
+                std::mem::size_of::<T>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )
+        };
+        (hr == windows::Win32::Foundation::S_OK).then_some(value)
+    }
+
+    fn collect(&mut self, context: &ID3D11DeviceContext, index: usize) -> bool {
+        use std::io::Write;
+        let slot = &self.slots[index];
+        if !slot.pending {
+            return true;
+        }
+        let Some(disjoint) = Self::get::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, &slot.disjoint) else { return false };
+        let mut stamps = Vec::with_capacity(slot.used);
+        for mark in &slot.marks[..slot.used] {
+            let Some(t) = Self::get::<u64>(context, mark) else { return false };
+            stamps.push(t);
+        }
+        let (blurs, used) = (slot.blurs, slot.used);
+        self.slots[index].pending = false;
+        if disjoint.Disjoint.as_bool() || used < 2 || disjoint.Frequency == 0 {
+            return true;
+        }
+        let us = |a: u64, b: u64| b.saturating_sub(a) as f64 * 1e6 / disjoint.Frequency as f64;
+        let frame = us(stamps[0], stamps[used - 1]);
+        let backdrop: f64 = stamps[1..used - 1].chunks(2).filter(|p| p.len() == 2).map(|p| us(p[0], p[1])).sum();
+        writeln!(self.out, "{frame:.1} {backdrop:.1} {blurs}").log_err();
+        true
+    }
+
+    fn begin(&mut self, context: &ID3D11DeviceContext) {
+        let index = self.next;
+        self.active = self.collect(context, index);
+        if !self.active {
+            return;
+        }
+        let slot = &mut self.slots[index];
+        slot.used = 0;
+        self.blurs = 0;
+        unsafe { context.Begin(&slot.disjoint) };
+        self.mark(context);
+    }
+
+    fn mark(&mut self, context: &ID3D11DeviceContext) {
+        if !self.active {
+            return;
+        }
+        let slot = &mut self.slots[self.next];
+        if slot.used + 1 < TIMER_MARKS {
+            unsafe { context.End(&slot.marks[slot.used]) };
+            slot.used += 1;
+        }
+    }
+
+    fn end(&mut self, context: &ID3D11DeviceContext) {
+        if !self.active {
+            return;
+        }
+        let blurs = self.blurs;
+        let slot = &mut self.slots[self.next];
+        unsafe { context.End(&slot.marks[slot.used]) };
+        slot.used += 1;
+        slot.blurs = blurs;
+        unsafe { context.End(&slot.disjoint) };
+        slot.pending = true;
+        self.next = (self.next + 1) % self.slots.len();
+        self.active = false;
     }
 }
