@@ -130,6 +130,28 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     )
 }
 
+pub(crate) fn autoscroll_cursor() -> HCURSOR {
+    static SIZEALL: OnceLock<SafeCursor> = OnceLock::new();
+    *(*SIZEALL.get_or_init(|| {
+        HCURSOR(
+            unsafe {
+                LoadImageW(
+                    None,
+                    IDC_SIZEALL,
+                    IMAGE_CURSOR,
+                    0,
+                    0,
+                    LR_DEFAULTSIZE | LR_SHARED,
+                )
+            }
+            .log_err()
+            .unwrap_or_default()
+            .0,
+        )
+        .into()
+    }))
+}
+
 /// This function is used to configure the dark mode for the window built-in title bar.
 pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) {
     let dark_mode_enabled: BOOL = match appearance {
