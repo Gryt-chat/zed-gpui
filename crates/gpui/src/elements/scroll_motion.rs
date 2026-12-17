@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use scheduler::Instant;
 
-use crate::{Global, Pixels, Point, Size};
+use crate::{Global, Pixels, Point, ScrollEvent, ScrollSource, Size};
 
 /// Set this global to make wheel notches glide and let scroll areas pull past their ends and spring back.
 #[derive(Clone, Copy, Debug, Default)]
@@ -18,10 +18,29 @@ const RUBBER: f32 = 0.55;
 const BOUNCE_OMEGA: f32 = std::f32::consts::TAU / 0.4;
 const QUIET: Duration = Duration::from_millis(80);
 const MAX_PULL: f32 = 0.5;
-// A wheel glide arrives as a stream of precise deltas, so past an end they give less the further out it is.
+// A wheel glide keeps sending deltas, so past an end it gives less the further out it is.
+// A trackpad keeps the native rubber band.
 const PRECISE_GIVE: f32 = 0.15;
 const PRECISE_PULL: f32 = 0.2;
 const MAX_STEP: f32 = 0.05;
+
+/// What kind of scroll input a delta came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Input {
+    Notch,
+    Finger,
+    Glide,
+}
+
+impl Input {
+    pub fn of(event: &ScrollEvent) -> Self {
+        match (event.source, event.delta.precise()) {
+            (ScrollSource::WheelGlide, _) => Input::Glide,
+            (_, true) => Input::Finger,
+            (_, false) => Input::Notch,
+        }
+    }
+}
 
 /// One axis of a scroll area's motion, in scroll distance: 0 at the start, `max` at the end.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,7 +88,7 @@ impl Motion {
         }
     }
 
-    pub fn input(&mut self, delta: f32, precise: bool, current: f32, max: f32, viewport: f32, now: Instant) {
+    pub fn input(&mut self, delta: f32, kind: Input, current: f32, max: f32, viewport: f32, now: Instant) {
         if delta == 0. || max <= 0. {
             return;
         }
@@ -87,7 +106,10 @@ impl Motion {
             a.vel = 0.;
         }
         let (lo, hi) = (-MAX_PULL * viewport, max + MAX_PULL * viewport);
-        if precise {
+        if kind == Input::Finger {
+            a.pos = (a.pos + delta).clamp(lo, hi);
+            a.target = a.pos;
+        } else if kind == Input::Glide {
             let next = a.pos + delta;
             let edge = next.clamp(0., max);
             let (was, past) = (a.pos - a.pos.clamp(0., max), next - edge);
@@ -167,7 +189,7 @@ mod tests {
     fn a_wheel_notch_glides_to_exactly_its_distance() {
         let t0 = Instant::now();
         let mut m = Motion::default();
-        m.input(60., false, 100., 1000., 600., t0);
+        m.input(60., Input::Notch, 100., 1000., 600., t0);
         let (_, shown, settled) = run(&mut m, t0, 16, 1000.);
         assert!(shown > 100. && shown < 160., "still gliding at 16 ms: {shown}");
         let (_, shown, settled2) = run(&mut m, t0 + Duration::from_millis(16), 2000, 1000.);
@@ -180,9 +202,9 @@ mod tests {
     fn notches_in_a_row_add_up() {
         let t0 = Instant::now();
         let mut m = Motion::default();
-        m.input(60., false, 0., 1000., 600., t0);
+        m.input(60., Input::Notch, 0., 1000., 600., t0);
         m.step(1000., 600., t0 + Duration::from_millis(30));
-        m.input(60., false, 0., 1000., 600., t0 + Duration::from_millis(30));
+        m.input(60., Input::Notch, 0., 1000., 600., t0 + Duration::from_millis(30));
         let (_, shown, _) = run(&mut m, t0 + Duration::from_millis(30), 2000, 1000.);
         assert_eq!(shown, 120.);
     }
@@ -191,7 +213,7 @@ mod tests {
     fn pulling_past_the_end_gives_a_little_and_springs_back() {
         let t0 = Instant::now();
         let mut m = Motion::default();
-        m.input(60., false, 1000., 1000., 600., t0);
+        m.input(60., Input::Notch, 1000., 1000., 600., t0);
         let mut deepest: f32 = 0.;
         let mut now = t0;
         for _ in 0..200 {
@@ -218,7 +240,7 @@ mod tests {
     fn a_trackpad_follows_the_finger_without_lag() {
         let t0 = Instant::now();
         let mut m = Motion::default();
-        m.input(25., true, 200., 1000., 600., t0);
+        m.input(25., Input::Finger, 200., 1000., 600., t0);
         assert_eq!(m.step(1000., 600., t0), Some((225., 225.)));
         assert!(!m.is_active());
     }
@@ -228,12 +250,12 @@ mod tests {
         let t0 = Instant::now();
         let mut m = Motion::default();
         for i in 0..60 {
-            m.input(40., true, 1000., 1000., 600., t0 + Duration::from_millis(i * 8));
+            m.input(40., Input::Glide, 1000., 1000., 600., t0 + Duration::from_millis(i * 8));
         }
         let (shown, _) = m.step(1000., 600., t0 + Duration::from_millis(480)).unwrap();
         assert!(shown - 1000. < 50., "overshoot {}", shown - 1000.);
         let mut nudge = Motion::default();
-        nudge.input(40., true, 1000., 1000., 600., t0);
+        nudge.input(40., Input::Glide, 1000., 1000., 600., t0);
         let (shown, _) = nudge.step(1000., 600., t0).unwrap();
         assert!(shown - 1000. > 3., "a nudge still stretches: {}", shown - 1000.);
     }
@@ -241,7 +263,7 @@ mod tests {
     #[test]
     fn nothing_moves_when_everything_fits() {
         let mut m = Motion::default();
-        m.input(60., false, 0., 0., 600., Instant::now());
+        m.input(60., Input::Notch, 0., 0., 600., Instant::now());
         assert!(!m.is_active());
     }
 }
