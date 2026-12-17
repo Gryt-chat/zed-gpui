@@ -1308,6 +1308,12 @@ BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint 
     return output;
 }
 
+// A quarter-circle bevel: 1 at the rim, falling steeply to 0 at the far side of the curve.
+float backdrop_bevel(float t) {
+    float u = 1.0 - saturate(t);
+    return 1.0 - sqrt(max(1.0 - u * u, 0.0));
+}
+
 float4 backdrop_blur_line(BackdropBlur blur, bool across, float2 center) {
     // Samples stay inside the element, as CSS takes the backdrop at its edge rather than past it.
     float2 lo = blur.small_rect.origin + 0.5;
@@ -1339,26 +1345,41 @@ float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
     float2 center = position / blur.scale;
     float3 color = backdrop_blur_line(blur, false, center).rgb;
     float distance = quad_sdf(position, blur.bounds, blur.corner_radii);
-    if (-distance < max(blur.lens_width, blur.rim_width)) {
-        float2 step_x = float2(0.5, 0.0);
-        float2 step_y = float2(0.0, 0.5);
+    float depth = max(-distance, 0.0);
+    if (depth < max(blur.lens_width, blur.rim_width * 12.0)) {
+        // Normal from corners rounded to at least the lens width, so it doesn't crease along the diagonals.
+        float round_to = min(blur.lens_width, 0.5 * min(blur.bounds.size.x, blur.bounds.size.y));
+        Corners smooth_corners = blur.corner_radii;
+        smooth_corners.top_left = max(smooth_corners.top_left, round_to);
+        smooth_corners.top_right = max(smooth_corners.top_right, round_to);
+        smooth_corners.bottom_right = max(smooth_corners.bottom_right, round_to);
+        smooth_corners.bottom_left = max(smooth_corners.bottom_left, round_to);
         float2 slope = float2(
-            quad_sdf(position + step_x, blur.bounds, blur.corner_radii) - quad_sdf(position - step_x, blur.bounds, blur.corner_radii),
-            quad_sdf(position + step_y, blur.bounds, blur.corner_radii) - quad_sdf(position - step_y, blur.bounds, blur.corner_radii));
+            quad_sdf(position + float2(0.5, 0.0), blur.bounds, smooth_corners) - quad_sdf(position - float2(0.5, 0.0), blur.bounds, smooth_corners),
+            quad_sdf(position + float2(0.0, 0.5), blur.bounds, smooth_corners) - quad_sdf(position - float2(0.0, 0.5), blur.bounds, smooth_corners));
         float2 outward = slope / max(length(slope), 0.0001);
-        float bend = 1.0 - saturate(-distance / max(blur.lens_width, 0.0001));
-        float2 shift = -outward * blur.refraction * bend * bend / blur.scale;
-        if (any(shift != 0.0)) {
-            color = backdrop_blur_line(blur, false, center + shift).rgb;
-            if (blur.dispersion > 0.0) {
-                color.r = backdrop_blur_line(blur, false, center + shift * (1.0 + blur.dispersion)).r;
-                color.b = backdrop_blur_line(blur, false, center + shift * (1.0 - blur.dispersion)).b;
+        if (blur.refraction > 0.0 && depth < blur.lens_width) {
+            // A rim that squeezes many backdrop pixels into one is averaged over them, with red bending most.
+            float3 sum = float3(0.0, 0.0, 0.0);
+            float3 weights = float3(0.0, 0.0, 0.0);
+            [loop]
+            for (uint i = 0; i < 8; i++) {
+                float t = (float(i) + 0.5) / 8.0;
+                float sub = (float((i * 5u + 2u) & 7u) + 0.5) / 8.0 - 0.5;
+                float3 w = max(1.0 - abs(t - float3(0.0, 0.5, 1.0)) * 1.9, 0.0);
+                float pull = blur.refraction * backdrop_bevel((depth + sub) / blur.lens_width) * (1.0 + blur.dispersion * (1.0 - 2.0 * t));
+                sum += backdrop_blur_line(blur, false, (position - outward * (pull + sub)) / blur.scale).rgb * w;
+                weights += w;
             }
+            color = sum / weights;
         }
-        // Light from above and a little left, catching the top and bottom edges most.
-        float facing = 0.35 + 0.65 * abs(dot(outward, normalize(float2(-0.4, -1.0))));
-        float edge = 1.0 - saturate(-distance / max(blur.rim_width, 0.0001));
-        color = saturate(color + blur.rim * edge * facing);
+        // Light from above and a little left catches the top and bottom edges.
+        float facing = dot(outward, normalize(float2(-0.4, -1.0)));
+        float lit = 0.25 + 0.75 * min(pow(max(facing, 0.0), 1.6) + pow(max(-facing, 0.0), 1.2), 1.0);
+        float rim_width = max(blur.rim_width, 0.9);
+        float line_part = exp(-pow((depth - rim_width * 0.55) / (rim_width * 0.68), 2.0));
+        float profile = 0.55 * line_part + 0.45 * exp(-depth / (rim_width * 3.2));
+        color = lerp(color, float3(1.0, 1.0, 1.0), saturate(blur.rim * lit * profile));
     }
     return float4(color, blur.opacity * saturate(0.5 - distance));
 }
