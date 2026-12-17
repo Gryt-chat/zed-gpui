@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
 #include "alpha_correction.hlsl"
 
 cbuffer GlobalParams: register(b0) {
@@ -1273,8 +1274,8 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
 **
 */
 
-// `backdrop-filter: blur()` as two passes of a separable Gaussian, as shaders.metal has it. The first reads
-// a copy of the frame along x into the path scratch texture; the second reads that along y back into the frame.
+// `backdrop-filter: blur()` as two passes of a separable Gaussian. The first reads a mip of a copy of the frame
+// along x into the path scratch texture; the second reads that along y back into the frame, scaled up.
 struct BackdropBlur {
     Bounds bounds;
     Bounds rect;
@@ -1282,6 +1283,8 @@ struct BackdropBlur {
     float2 direction;
     float sigma;
     float opacity;
+    float scale;
+    Bounds small_rect;
 };
 
 struct BackdropBlurVertexOutput {
@@ -1301,9 +1304,15 @@ BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint 
 
 float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
     BackdropBlur blur = backdrop_blurs[input.blur_id];
+    // A negative opacity is the first pass, into scratch.
+    bool across = blur.opacity < 0.0;
     // Samples stay inside the element, as CSS takes the backdrop at its edge rather than past it.
-    float2 lo = blur.rect.origin + 0.5;
-    float2 hi = lo + blur.rect.size - 1.0;
+    float2 lo = blur.small_rect.origin + 0.5;
+    float2 hi = lo + blur.small_rect.size - 1.0;
+    float2 center = across ? input.position.xy : input.position.xy / blur.scale;
+    uint level = uint(round(log2(blur.scale)));
+    float2 scratch_size;
+    t_sprite.GetDimensions(scratch_size.x, scratch_size.y);
     float sigma = max(blur.sigma, 0.5);
     int reach = int(ceil(sigma * 3.0));
     float4 sum = float4(0.0, 0.0, 0.0, 0.0);
@@ -1311,13 +1320,12 @@ float4 backdrop_blur_fragment(BackdropBlurVertexOutput input): SV_Target {
     [loop]
     for (int i = -reach; i <= reach; i++) {
         float weight = exp(-0.5 * float(i * i) / (sigma * sigma));
-        float2 at = clamp(input.position.xy + blur.direction * float(i), lo, hi);
-        sum += t_sprite.Load(int3(int2(floor(at)), 0)) * weight;
+        float2 at = clamp(center + blur.direction * float(i), lo, hi);
+        sum += (across ? t_sprite.Load(int3(int2(floor(at)), level)) : t_sprite.SampleLevel(s_sprite, at / scratch_size, 0.0)) * weight;
         total += weight;
     }
     float4 color = sum / total;
-    // A negative opacity is the first pass, into scratch.
-    if (blur.opacity < 0.0) {
+    if (across) {
         return float4(color.rgb, 1.0);
     }
     float distance = quad_sdf(input.position.xy, blur.bounds, blur.corner_radii);
