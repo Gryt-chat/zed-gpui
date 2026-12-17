@@ -552,6 +552,9 @@ pub enum ScrollSource {
     /// A pan of a finger on a touchscreen, recognized by GPUI, including the
     /// momentum GPUI synthesizes after the finger lifts.
     Touch,
+    /// A mouse wheel's glide that the platform synthesizes frame by frame
+    /// from wheel notches, with precise deltas.
+    WheelGlide,
 }
 
 impl Sealed for ScrollEvent {}

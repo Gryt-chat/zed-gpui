@@ -956,7 +956,7 @@ impl StateInner {
         scroll_top: &ListOffset,
         height: Pixels,
         delta: Point<Pixels>,
-        precise: bool,
+        kind: super::scroll_motion::Input,
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
@@ -969,7 +969,7 @@ impl StateInner {
         }
         let current = self.current_scroll_top(height);
         let max = self.scroll_max(height);
-        self.motion.input(-f32::from(delta.y), precise, current.into(), max.into(), height.into(), Instant::now());
+        self.motion.input(-f32::from(delta.y), kind, current.into(), max.into(), height.into(), Instant::now());
         if delta.y > px(0.) {
             self.follow_state.stop_following();
         }
@@ -1734,11 +1734,11 @@ impl Element for List {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 if cx.has_global::<super::ScrollGlide>() {
                     let delta = event.delta.pixel_delta(px(20.));
-                    let precise = event.delta.precise();
+                    let kind = super::scroll_motion::Input::of(event);
                     return list_state
                         .0
                         .borrow_mut()
-                        .glide_input(&scroll_top, height, delta, precise, current_view, window, cx);
+                        .glide_input(&scroll_top, height, delta, kind, current_view, window, cx);
                 }
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));

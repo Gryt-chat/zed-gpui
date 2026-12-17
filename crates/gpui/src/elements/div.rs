@@ -3458,10 +3458,10 @@ impl Interactivity {
                     let glide = ongoing_scroll.as_ref().filter(|o| cx.has_global::<super::ScrollGlide>() && o.borrow().motion.laid_out);
                     if let Some(ongoing) = glide {
                         let m = &mut ongoing.borrow_mut().motion;
-                        let (now, precise) = (Instant::now(), event.delta.precise());
+                        let (now, kind) = (Instant::now(), super::scroll_motion::Input::of(event));
                         let (max, view) = (m.max, m.viewport);
-                        m.x.input(-f32::from(delta_x), precise, -f32::from(scroll_offset.x), max.x.into(), view.width.into(), now);
-                        m.y.input(-f32::from(delta_y), precise, -f32::from(scroll_offset.y), max.y.into(), view.height.into(), now);
+                        m.x.input(-f32::from(delta_x), kind, -f32::from(scroll_offset.x), max.x.into(), view.width.into(), now);
+                        m.y.input(-f32::from(delta_y), kind, -f32::from(scroll_offset.y), max.y.into(), view.height.into(), now);
                         if m.is_active() {
                             cx.notify(current_view);
                         }

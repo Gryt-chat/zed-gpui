@@ -1399,7 +1399,7 @@ impl WindowsWindowInner {
                     delta: ScrollDelta::Pixels(point(px(0.0), px(distance))),
                     modifiers,
                     touch_phase: TouchPhase::Moved,
-                    source: ScrollSource::Pointer,
+                    source: ScrollSource::WheelGlide,
                 }));
                 self.state.callbacks.input.set(Some(func));
             }
