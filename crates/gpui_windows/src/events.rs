@@ -373,6 +373,10 @@ impl WindowsWindowInner {
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
         // selections. A real move always has a different position OR a button held.
+        self.state
+            .autoscroll
+            .borrow_mut()
+            .pointer_moved(new_position);
         if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
             return Some(1);
         }
@@ -424,6 +428,7 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.end_autoscroll();
         let Some(input) = handle_key_event(
             wparam,
             lparam,
@@ -484,6 +489,10 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
 
+        if self.state.autoscroll.borrow_mut().press(button) {
+            self.show_app_cursor();
+            return Some(0);
+        }
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -492,10 +501,11 @@ impl WindowsWindowInner {
         let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
         let click_count = self.state.click_state.update(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
+        let position = logical_point(x as f32, y as f32, scale_factor);
 
         let input = PlatformInput::MouseDown(MouseDownEvent {
             button,
-            position: logical_point(x as f32, y as f32, scale_factor),
+            position,
             modifiers: current_modifiers(),
             click_count,
             first_mouse: false,
@@ -503,6 +513,13 @@ impl WindowsWindowInner {
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
 
+        if button == MouseButton::Middle && !handled {
+            self.state
+                .autoscroll
+                .borrow_mut()
+                .start(position, std::time::Instant::now());
+            unsafe { SetCursor(Some(autoscroll_cursor())) };
+        }
         if handled { Some(0) } else { Some(1) }
     }
 
@@ -514,6 +531,18 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         unsafe { ReleaseCapture().log_err() };
 
+        let (swallow, ended) = {
+            let mut autoscroll = self.state.autoscroll.borrow_mut();
+            let was_active = autoscroll.is_active();
+            let swallow = autoscroll.release(button, std::time::Instant::now());
+            (swallow, was_active && !autoscroll.is_active())
+        };
+        if ended {
+            self.show_app_cursor();
+        }
+        if swallow {
+            return Some(0);
+        }
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -555,6 +584,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.end_autoscroll();
         let modifiers = current_modifiers();
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -617,6 +647,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.end_autoscroll();
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -819,6 +850,7 @@ impl WindowsWindowInner {
         let this = self.clone();
 
         if !activated {
+            this.end_autoscroll();
             this.state.cursor_visible.store(true, Ordering::Relaxed);
         }
 
@@ -1051,8 +1083,10 @@ impl WindowsWindowInner {
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        let position = logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+        self.state.autoscroll.borrow_mut().pointer_moved(position);
         let input = PlatformInput::MouseMove(MouseMoveEvent {
-            position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
+            position,
             pressed_button: None,
             modifiers: current_modifiers(),
         });
@@ -1069,6 +1103,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.end_autoscroll();
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1185,7 +1220,7 @@ impl WindowsWindowInner {
         });
 
         if had_cursor != self.state.current_cursor.get().is_some() {
-            unsafe { SetCursor(self.state.current_cursor.get()) };
+            unsafe { SetCursor(self.shown_cursor()) };
         }
 
         Some(0)
@@ -1208,7 +1243,7 @@ impl WindowsWindowInner {
             return None;
         }
         let cursor = if self.state.cursor_visible.load(Ordering::Relaxed) {
-            self.state.current_cursor.get()
+            self.shown_cursor()
         } else {
             None
         };
@@ -1405,6 +1440,25 @@ impl WindowsWindowInner {
             }
         }
 
+        let autoscrolled = {
+            let mut autoscroll = self.state.autoscroll.borrow_mut();
+            autoscroll
+                .step(std::time::Instant::now())
+                .zip(autoscroll.anchor())
+        };
+        if let Some((delta, position)) = autoscrolled.filter(|(d, _)| d.x != 0.0 || d.y != 0.0)
+            && let Some(mut func) = self.state.callbacks.input.take()
+        {
+            func(PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(delta.x), px(delta.y))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::WheelGlide,
+            }));
+            self.state.callbacks.input.set(Some(func));
+        }
+
         let force_render = force_render || self.state.force_render_pending.take();
         if force_render {
             // Re-enable drawing after a device loss recovery. The forced render
@@ -1465,8 +1519,28 @@ impl WindowsWindowInner {
     fn restore_cursor_after_hide(&self) {
         if !self.state.cursor_visible.swap(true, Ordering::Relaxed) {
             unsafe {
-                SetCursor(self.state.current_cursor.get());
+                SetCursor(self.shown_cursor());
             }
+        }
+    }
+
+    fn shown_cursor(&self) -> Option<HCURSOR> {
+        if self.state.autoscroll.borrow().is_active() {
+            Some(autoscroll_cursor())
+        } else {
+            self.state.current_cursor.get()
+        }
+    }
+
+    fn show_app_cursor(&self) {
+        if self.state.cursor_visible.load(Ordering::Relaxed) {
+            unsafe { SetCursor(self.state.current_cursor.get()) };
+        }
+    }
+
+    fn end_autoscroll(&self) {
+        if self.state.autoscroll.borrow_mut().stop() {
+            self.show_app_cursor();
         }
     }
 
