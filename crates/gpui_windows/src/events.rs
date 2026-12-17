@@ -581,6 +581,14 @@ impl WindowsWindowInner {
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        if modifiers == Modifiers::none() {
+            let mut glide = self.state.wheel_glide.borrow_mut();
+            glide.position = logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+            glide.modifiers = modifiers;
+            glide.push(wheel_distance, std::time::Instant::now());
+            self.state.callbacks.input.set(Some(func));
+            return Some(0);
+        }
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
             delta: ScrollDelta::Lines(match modifiers.shift {
@@ -1375,6 +1383,24 @@ impl WindowsWindowInner {
                 for event in events {
                     func(event);
                 }
+                self.state.callbacks.input.set(Some(func));
+            }
+        }
+
+        let glided = self.state.wheel_glide.borrow_mut().step(std::time::Instant::now());
+        if let Some(distance) = glided.filter(|d| *d != 0.0) {
+            let (position, modifiers) = {
+                let glide = self.state.wheel_glide.borrow();
+                (glide.position, glide.modifiers)
+            };
+            if let Some(mut func) = self.state.callbacks.input.take() {
+                func(PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(distance))),
+                    modifiers,
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }));
                 self.state.callbacks.input.set(Some(func));
             }
         }

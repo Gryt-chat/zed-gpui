@@ -18,6 +18,9 @@ const RUBBER: f32 = 0.55;
 const BOUNCE_OMEGA: f32 = std::f32::consts::TAU / 0.4;
 const QUIET: Duration = Duration::from_millis(80);
 const MAX_PULL: f32 = 0.5;
+// A wheel glide arrives as a stream of precise deltas, so past an end they give less the further out it is.
+const PRECISE_GIVE: f32 = 0.15;
+const PRECISE_PULL: f32 = 0.2;
 const MAX_STEP: f32 = 0.05;
 
 /// One axis of a scroll area's motion, in scroll distance: 0 at the start, `max` at the end.
@@ -85,7 +88,13 @@ impl Motion {
         }
         let (lo, hi) = (-MAX_PULL * viewport, max + MAX_PULL * viewport);
         if precise {
-            a.pos = (a.pos + delta).clamp(lo, hi);
+            let next = a.pos + delta;
+            let edge = next.clamp(0., max);
+            let (was, past) = (a.pos - a.pos.clamp(0., max), next - edge);
+            let pull = PRECISE_PULL * viewport;
+            let give = PRECISE_GIVE * (1. - was.abs() / pull).max(0.).powi(2);
+            let past = if past.abs() > was.abs() { was + (past - was) * give } else { past };
+            a.pos = (edge + past).clamp(-pull, max + pull);
             a.target = a.pos;
         } else {
             a.target = (a.target + delta).clamp(lo, hi);
@@ -212,6 +221,21 @@ mod tests {
         m.input(25., true, 200., 1000., 600., t0);
         assert_eq!(m.step(1000., 600., t0), Some((225., 225.)));
         assert!(!m.is_active());
+    }
+
+    #[test]
+    fn a_long_glide_into_an_end_barely_gets_past_it() {
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        for i in 0..60 {
+            m.input(40., true, 1000., 1000., 600., t0 + Duration::from_millis(i * 8));
+        }
+        let (shown, _) = m.step(1000., 600., t0 + Duration::from_millis(480)).unwrap();
+        assert!(shown - 1000. < 50., "overshoot {}", shown - 1000.);
+        let mut nudge = Motion::default();
+        nudge.input(40., true, 1000., 1000., 600., t0);
+        let (shown, _) = nudge.step(1000., 600., t0).unwrap();
+        assert!(shown - 1000. > 3., "a nudge still stretches: {}", shown - 1000.);
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod system_notifications;
 mod system_settings;
 mod util;
 mod vsync;
+mod wheel_glide;
 mod window;
 mod wrapper;
 
