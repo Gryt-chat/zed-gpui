@@ -63,6 +63,7 @@ pub struct WindowsWindowState {
     pub hovered: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
+    pub(crate) wheel_glide: RefCell<crate::wheel_glide::WheelGlide>,
 
     pub renderer: RefCell<DirectXRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -191,6 +192,7 @@ impl WindowsWindowState {
             invalidate_devices,
             draw_coordinator,
             direct_manipulation,
+            wheel_glide: RefCell::default(),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
