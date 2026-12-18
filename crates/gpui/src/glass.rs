@@ -54,7 +54,7 @@ pub struct BackdropGlass {
     pub specular_width: f32,
     /// Softness of the lit edge past its width.
     pub specular_blur: f32,
-    /// Direction of the light, in radians.
+    /// Direction of the light, in radians. Only edges facing it are lit.
     pub specular_angle: f32,
     /// Saturation of the backdrop under the lit edge.
     pub specular_saturation: f32,
