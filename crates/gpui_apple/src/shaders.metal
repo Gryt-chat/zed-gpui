@@ -1430,7 +1430,7 @@ float glass_surface_height(float x, float surface_type) {
   if (t == 0) { return sqrt(1. - pow(1. - x, 2.)); }
   if (t == 1) { return pow(1. - pow(1. - x, 4.), 0.25); }
   if (t == 2) { return 1. - sqrt(1. - pow(1. - x, 2.)); }
-  float convex = pow(max(1. - pow(1. - x * 2., 4.), 0.), 0.25);
+  float convex = pow(max(1. - pow(abs(1. - x * 2.), 4.), 0.), 0.25);
   float concave = 1. - sqrt(1. - pow(1. - x, 2.)) + 0.1;
   float smootherstep = 6. * pow(x, 5.) - 15. * pow(x, 4.) + 10. * pow(x, 3.);
   return convex * (1. - smootherstep) + concave * smootherstep;
