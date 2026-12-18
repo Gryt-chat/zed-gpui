@@ -2192,6 +2192,7 @@ pub struct Interactivity {
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
     pub(crate) content_size: Size<Pixels>,
+    pub(crate) scroll_max: std::cell::Cell<Point<Pixels>>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
@@ -2557,6 +2558,7 @@ impl Interactivity {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
             }
 
+            self.scroll_max.set(scroll_max);
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
@@ -3415,6 +3417,7 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let scroll_max = self.scroll_max.get();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3454,6 +3457,10 @@ impl Interactivity {
                         } else {
                             delta_x = Pixels::ZERO;
                         }
+                    }
+                    // A box that can scroll this way keeps the wheel, so the boxes around it stay put.
+                    if (!delta.x.is_zero() && overflow.x == Overflow::Scroll && scroll_max.x > Pixels::ZERO) || (!delta.y.is_zero() && overflow.y == Overflow::Scroll && scroll_max.y > Pixels::ZERO) {
+                        cx.stop_propagation();
                     }
                     let glide = ongoing_scroll.as_ref().filter(|o| cx.has_global::<super::ScrollGlide>() && o.borrow().motion.laid_out);
                     if let Some(ongoing) = glide {
@@ -4535,7 +4542,8 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, Keystroke,
-        MouseMoveEvent, TestAppContext, TouchEvent, TouchId, canvas, util::FluentBuilder as _,
+        MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId, VisualTestContext, canvas,
+        util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
 
@@ -5739,6 +5747,50 @@ mod tests {
             .unwrap();
 
         assert_eq!(focused, Some(item_b.id));
+    }
+
+    #[gpui::test]
+    fn test_wheel_over_an_inner_scroll_box_leaves_the_outer_one(cx: &mut TestAppContext) {
+        struct Nested(ScrollHandle, ScrollHandle);
+
+        impl Render for Nested {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .child(
+                        div()
+                            .id("inner")
+                            .h(px(50.))
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.1)
+                            .child(div().w_full().h(px(200.))),
+                    )
+                    .child(div().w_full().h(px(300.)))
+            }
+        }
+
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let cx = cx.add_empty_window();
+        let handles = (outer.clone(), inner.clone());
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), move |_, cx| {
+            cx.new(|_| Nested(handles.0.clone(), handles.1.clone())).into_any_element()
+        });
+        let wheel = |cx: &mut VisualTestContext, y: f32| {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(y)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
+                ..Default::default()
+            })
+        };
+
+        wheel(cx, 10.);
+        assert_eq!((outer.offset().y, inner.offset().y), (px(0.), px(-30.)));
+        wheel(cx, 80.);
+        assert_eq!((outer.offset().y, inner.offset().y), (px(-30.), px(-30.)));
     }
 
     #[gpui::test]

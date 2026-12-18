@@ -1732,6 +1732,9 @@ impl Element for List {
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                if event.delta.pixel_delta(px(20.)).y != px(0.) && list_state.0.borrow().scroll_max(height) > px(0.) {
+                    cx.stop_propagation();
+                }
                 if cx.has_global::<super::ScrollGlide>() {
                     let delta = event.delta.pixel_delta(px(20.));
                     let kind = super::scroll_motion::Input::of(event);
