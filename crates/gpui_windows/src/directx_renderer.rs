@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
 // Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop glass, ported from glass-effect-webgpu.
 use std::{
     slice,
     sync::{Arc, OnceLock},
@@ -151,12 +152,14 @@ struct DirectXRenderPipelines {
     /// A backdrop blur's first pass, written over the scratch texture, and its second, blended into the frame.
     backdrop_blur_across: PipelineState<BackdropBlurParams>,
     backdrop_blur_down: PipelineState<BackdropBlurParams>,
+    backdrop_glass: PipelineState<BackdropGlassParams>,
 }
 
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+    clamp_sampler: Option<ID3D11SamplerState>,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -821,6 +824,40 @@ impl DirectXRenderer {
         };
         let context = &devices.device_context;
         for blur in blurs {
+            if let Some(glass) = &blur.glass {
+                let params = backdrop_glass_params(blur, glass, [width, height], levels);
+                if params.clip[2] <= params.clip[0] || params.clip[3] <= params.clip[1] {
+                    continue;
+                }
+                let (lod, reach) = backdrop_glass_reach(&params);
+                let b = blur.bounds;
+                let copy = D3D11_BOX {
+                    left: (b.origin.x.0 - reach).floor().max(0.) as u32,
+                    top: (b.origin.y.0 - reach).floor().max(0.) as u32,
+                    front: 0,
+                    right: (b.origin.x.0 + b.size.width.0 + reach).ceil().clamp(0., width) as u32,
+                    bottom: (b.origin.y.0 + b.size.height.0 + reach).ceil().clamp(0., height) as u32,
+                    back: 1,
+                };
+                if copy.right <= copy.left || copy.bottom <= copy.top {
+                    continue;
+                }
+                unsafe {
+                    context.VSSetShaderResources(0, Some(&[None]));
+                    context.PSSetShaderResources(0, Some(&[None]));
+                    context.CopySubresourceRegion(&frame_copy, 0, copy.left, copy.top, 0, frame, 0, Some(&copy));
+                    if lod > 0 {
+                        context.GenerateMips(frame_copy_srv.as_ref().context("frame copy view missing")?);
+                    }
+                    context.OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+                    context.PSSetShaderResources(0, Some(slice::from_ref(&frame_copy_srv)));
+                    context.PSSetSamplers(1, Some(slice::from_ref(&self.globals.clamp_sampler)));
+                }
+                self.pipelines.backdrop_glass.update_buffer(&devices.device, context, &[params])?;
+                self.pipelines.backdrop_glass.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+                unsafe { context.PSSetShaderResources(0, Some(&[None])) };
+                continue;
+            }
             let rect = blur.bounds.intersect(&blur.content_mask.bounds).intersect(&viewport);
             if rect.is_empty() {
                 continue;
@@ -1272,6 +1309,8 @@ impl DirectXRenderPipelines {
             1,
             create_blend_state(device)?,
         )?;
+        let backdrop_glass =
+            PipelineState::new(device, "backdrop_glass_pipeline", ShaderModule::BackdropGlass, 1, create_blend_state(device)?)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1285,6 +1324,7 @@ impl DirectXRenderPipelines {
             poly_sprites,
             backdrop_blur_across,
             backdrop_blur_down,
+            backdrop_glass,
         })
     }
 }
@@ -1337,11 +1377,29 @@ impl DirectXGlobalElements {
             device.CreateSamplerState(&desc, Some(&mut output))?;
             output
         };
+        let clamp_sampler = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            output
+        };
 
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
             sampler,
+            clamp_sampler,
         })
     }
 }
@@ -1575,6 +1633,8 @@ struct BackdropBlurParams {
     scale: f32,
     small_rect: Bounds<ScaledPixels>,
 }
+
+const _: () = assert!(std::mem::size_of::<BackdropGlassParams>() == 192);
 
 impl Drop for DirectXRenderer {
     fn drop(&mut self) {
@@ -2067,6 +2127,7 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         BackdropBlur,
+        BackdropGlass,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2143,6 +2204,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::BackdropBlur => match target {
                     ShaderTarget::Vertex => BACKDROP_BLUR_VERTEX_BYTES,
                     ShaderTarget::Fragment => BACKDROP_BLUR_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropGlass => match target {
+                    ShaderTarget::Vertex => BACKDROP_GLASS_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_GLASS_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -2225,6 +2290,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::BackdropBlur => "backdrop_blur",
+                ShaderModule::BackdropGlass => "backdrop_glass",
             }
         }
     }
