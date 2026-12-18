@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
 // Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: images filtered with premultiplied alpha.
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -710,15 +711,36 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
+// The atlas is straight alpha, so filter premultiplied: plain sampling pulls in the colour under transparent texels.
+float4 sample_straight_alpha(texture2d<float> atlas, AtlasTile tile,
+                             float2 tile_position) {
+  float2 atlas_size = float2(atlas.get_width(), atlas.get_height());
+  float2 texel = tile_position * atlas_size - 0.5;
+  float2 base = floor(texel);
+  float2 f = texel - base;
+  int2 lo = int2(tile.bounds.origin.x, tile.bounds.origin.y);
+  int2 hi = lo + int2(tile.bounds.size.width, tile.bounds.size.height) - 1;
+  uint2 i0 = uint2(clamp(int2(base), lo, hi));
+  uint2 i1 = uint2(clamp(int2(base) + 1, lo, hi));
+  float4 a = atlas.read(i0);
+  float4 b = atlas.read(uint2(i1.x, i0.y));
+  float4 c = atlas.read(uint2(i0.x, i1.y));
+  float4 d = atlas.read(i1);
+  float4 w = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                    (1.0 - f.x) * f.y, f.x * f.y) *
+             float4(a.a, b.a, c.a, d.a);
+  float alpha = w.x + w.y + w.z + w.w;
+  float3 rgb = a.rgb * w.x + b.rgb * w.y + c.rgb * w.z + d.rgb * w.w;
+  return float4(rgb / max(alpha, 1e-6), alpha);
+}
+
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
     constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   PolychromeSprite sprite = sprites[input.sprite_id];
-  constexpr sampler atlas_texture_sampler(mag_filter::linear,
-                                          min_filter::linear);
   float4 sample =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+      sample_straight_alpha(atlas_texture, sprite.tile, input.tile_position);
   float distance =
       quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 

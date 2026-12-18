@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: images filtered with premultiplied alpha.
 #include "alpha_correction.hlsl"
 
 cbuffer GlobalParams: register(b0) {
@@ -1254,9 +1255,28 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     return output;
 }
 
+// The atlas is straight alpha, so filter premultiplied: plain sampling pulls in the colour under transparent texels.
+float4 sample_straight_alpha(AtlasBounds tile, float2 tile_position) {
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 texel = tile_position * atlas_size - 0.5;
+    float2 base = floor(texel);
+    float2 f = texel - base;
+    int2 i0 = clamp(int2(base), tile.origin, tile.origin + tile.size - 1);
+    int2 i1 = clamp(int2(base) + 1, tile.origin, tile.origin + tile.size - 1);
+    float4 a = t_sprite.Load(int3(i0.x, i0.y, 0));
+    float4 b = t_sprite.Load(int3(i1.x, i0.y, 0));
+    float4 c = t_sprite.Load(int3(i0.x, i1.y, 0));
+    float4 d = t_sprite.Load(int3(i1.x, i1.y, 0));
+    float4 w = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) * float4(a.a, b.a, c.a, d.a);
+    float alpha = w.x + w.y + w.z + w.w;
+    float3 rgb = a.rgb * w.x + b.rgb * w.y + c.rgb * w.z + d.rgb * w.w;
+    return float4(rgb / max(alpha, 1e-6), alpha);
+}
+
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    float4 sample = sample_straight_alpha(sprite.tile.bounds, input.tile_position);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;

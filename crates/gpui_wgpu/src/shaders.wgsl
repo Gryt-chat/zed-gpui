@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: images filtered with premultiplied alpha.
 /* Functions useful for debugging:
 
 // A heat map color for debugging (blue -> cyan -> green -> yellow -> red).
@@ -1291,15 +1292,32 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     return out;
 }
 
+// The atlas is straight alpha, so filter premultiplied: plain sampling pulls in the colour under transparent texels.
+fn sample_straight_alpha(tile: AtlasBounds, tile_position: vec2<f32>) -> vec4<f32> {
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let texel = tile_position * atlas_size - 0.5;
+    let base = floor(texel);
+    let f = texel - base;
+    let i0 = clamp(vec2<i32>(base), tile.origin, tile.origin + tile.size - 1);
+    let i1 = clamp(vec2<i32>(base) + 1, tile.origin, tile.origin + tile.size - 1);
+    let a = textureLoad(t_sprite, i0, 0);
+    let b = textureLoad(t_sprite, vec2<i32>(i1.x, i0.y), 0);
+    let c = textureLoad(t_sprite, vec2<i32>(i0.x, i1.y), 0);
+    let d = textureLoad(t_sprite, i1, 0);
+    let w = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) * vec4<f32>(a.a, b.a, c.a, d.a);
+    let alpha = w.x + w.y + w.z + w.w;
+    let rgb = a.rgb * w.x + b.rgb * w.y + c.rgb * w.z + d.rgb * w.w;
+    return vec4<f32>(rgb / max(alpha, 1e-6), alpha);
+}
+
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
-    // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
+    let sample = sample_straight_alpha(sprite.tile.bounds, input.tile_position);
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     var color = sample;

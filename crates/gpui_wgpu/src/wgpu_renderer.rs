@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: a test that images are filtered with premultiplied alpha.
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -2800,6 +2801,60 @@ mod tests {
         // Rejection must leave the renderer usable.
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
         assert_eq!(image.dimensions(), (4, 4));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scaled_image_edge_takes_no_colour_from_transparent_texels() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let pixels: [u8; 8] = [0, 0, 0, 0, 255, 255, 255, 255];
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(1),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        device_size(2, 1),
+                        std::borrow::Cow::Borrowed(&pixels[..]),
+                    )))
+                },
+            )?
+            .expect("tile");
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: Size {
+                width: 16.0.into(),
+                height: 4.0.into(),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 4.0, gpui::red()));
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(16, 4))?;
+        for x in 0..16 {
+            let [red, ..] = image.get_pixel(x, 2).0;
+            assert!(
+                red >= 250,
+                "white over red came out darker at x {x}: {:?}",
+                image.get_pixel(x, 2).0
+            );
+        }
+        assert_pixel(&image, 15, 2, [255, 255, 255, 255]);
         Ok(())
     }
 
