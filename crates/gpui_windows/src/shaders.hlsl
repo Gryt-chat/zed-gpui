@@ -1500,7 +1500,7 @@ float2 glass_shape_normal(BackdropGlassParams g, float2 p) {
 float glass_specular(BackdropGlassParams g, float distance_from_edge, float2 direction) {
     float2 specular_dir = float2(cos(g.specular_angle), sin(g.specular_angle));
     float2 normal_2d = float2(direction.x, -direction.y);
-    float dot_product = abs(dot(normal_2d, specular_dir));
+    float dot_product = max(dot(normal_2d, specular_dir), 0.0);
     float taper = lerp(0.08, 1.0, dot_product * dot_product);
     float rim_width = max(g.specular_width * taper, 0.001) * g.ppp;
     float blur_width = max(g.specular_blur * taper, 0.0) * g.ppp;
