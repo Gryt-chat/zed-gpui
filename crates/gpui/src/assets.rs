@@ -1,4 +1,4 @@
-// Changed by Gryt-chat in 2026: `RenderImage::mip`, halved copies for drawing small.
+// Changed by Gryt-chat in 2026: `RenderImage::mip`, halved copies for drawing small, in premultiplied alpha.
 use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
@@ -91,9 +91,24 @@ impl RenderImage {
         };
         let halvings = if below.is_some() { 1 } else { level };
         let mut out = source.clone();
+        // Straight alpha: halving it as is mixes the black under transparent pixels into the edge.
+        for p in out.pixels_mut() {
+            let a = p[3] as u32;
+            for c in 0..3 {
+                p[c] = ((p[c] as u32 * a + 127) / 255) as u8;
+            }
+        }
         for _ in 0..halvings {
             let (w, h) = out.dimensions();
             out = image::imageops::resize(&out, (w / 2).max(1), (h / 2).max(1), image::imageops::FilterType::Triangle);
+        }
+        for p in out.pixels_mut() {
+            let a = p[3] as u32;
+            if a > 0 {
+                for c in 0..3 {
+                    p[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
         }
         let mut m = RenderImage::new([Frame::new(out)]);
         m.scale_factor = self.scale_factor;
@@ -167,5 +182,28 @@ mod tests {
         assert_eq!(image.render_size(0), Size::default());
         assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
         let _ = format!("{image:?}");
+    }
+
+    #[test]
+    fn halved_copies_take_no_colour_from_transparent_pixels() {
+        let mut picture = image::RgbaImage::new(8, 8);
+        for (x, _, p) in picture.enumerate_pixels_mut() {
+            *p = if x < 4 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            };
+        }
+        let image = RenderImage::new([Frame::new(picture)]);
+        let mip = image.mip(0, 2).expect("mip");
+        let pixels = mip.as_bytes(0).expect("pixels");
+        assert_eq!(mip.size(0), size(DevicePixels(2), DevicePixels(2)));
+        assert!(
+            pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255),
+            "the edge stays soft"
+        );
+        for p in pixels.chunks_exact(4).filter(|p| p[3] > 0) {
+            assert_eq!(&p[..3], &[255, 255, 255], "white came out darker: {p:?}");
+        }
     }
 }
