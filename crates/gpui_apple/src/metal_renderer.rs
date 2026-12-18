@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
 // Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: backdrop glass, ported from glass-effect-webgpu.
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -148,6 +149,7 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlay_erase_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     backdrop_blur_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_glass_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Each underlay drawn in the last frame: its id, its bounds and its clip, in device pixels.
     pub underlay_placements: Vec<(u64, Bounds<ScaledPixels>, Bounds<ScaledPixels>)>,
     unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -409,6 +411,14 @@ impl MetalRenderer {
             "backdrop_blur_fragment",
             MTLPixelFormat::BGRA8Unorm,
         )?;
+        let backdrop_glass_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "backdrop_glass",
+            "backdrop_glass_vertex",
+            "backdrop_glass_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
@@ -449,6 +459,7 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             underlay_erase_pipeline_state,
             backdrop_blur_pipeline_state,
+            backdrop_glass_pipeline_state,
             underlay_placements: Vec::new(),
             unit_vertices,
             instance_buffer_pool,
@@ -968,7 +979,10 @@ impl MetalRenderer {
                 PrimitiveBatch::BackdropBlurs(range) => {
                     command_encoder.endEncoding();
                     for blur in &scene.backdrop_blurs[range] {
-                        self.draw_backdrop_blur(blur, texture, viewport_size, &command_buffer)?;
+                        match blur.glass {
+                            Some(glass) => self.draw_backdrop_glass(blur, &glass, texture, viewport_size, &command_buffer)?,
+                            None => self.draw_backdrop_blur(blur, texture, viewport_size, &command_buffer)?,
+                        }
                     }
                     command_encoder = new_command_encoder_for_texture(
                         &command_buffer,
@@ -1070,6 +1084,66 @@ impl MetalRenderer {
             }
             encoder.endEncoding();
         }
+        Ok(())
+    }
+
+    /// Copies the frame round the glass into the mipmapped texture, fills its mips, and draws the glass from it.
+    fn draw_backdrop_glass(
+        &mut self,
+        blur: &gpui::BackdropBlur,
+        glass: &gpui::BackdropGlass,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
+        let (width, height) = (viewport_size.width.0 as usize, viewport_size.height.0 as usize);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let levels = (usize::BITS - width.max(height).leading_zeros()).min(BACKDROP_MAX_LEVELS);
+        let params = gpui::backdrop_glass_params(blur, glass, [width as f32, height as f32], levels);
+        if params.clip[2] <= params.clip[0] || params.clip[3] <= params.clip[1] {
+            return Ok(());
+        }
+        let (lod, reach) = gpui::backdrop_glass_reach(&params);
+        let b = blur.bounds;
+        let x0 = (b.origin.x.0 - reach).floor().max(0.) as usize;
+        let y0 = (b.origin.y.0 - reach).floor().max(0.) as usize;
+        let x1 = ((b.origin.x.0 + b.size.width.0 + reach).ceil() as usize).min(width);
+        let y1 = ((b.origin.y.0 + b.size.height.0 + reach).ceil() as usize).min(height);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let copy = self.backdrop_texture(width, height, levels)?;
+        let blit = command_buffer.blitCommandEncoder().context("creating blit command encoder")?;
+        // SAFETY: the region lies inside both textures, which have the same size and format.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                texture,
+                0,
+                0,
+                MTLOrigin { x: x0, y: y0, z: 0 },
+                MTLSize { width: x1 - x0, height: y1 - y0, depth: 1 },
+                &copy,
+                0,
+                0,
+                MTLOrigin { x: x0, y: y0, z: 0 },
+            );
+        }
+        if lod > 0 {
+            blit.generateMipmapsForTexture(&copy);
+        }
+        blit.endEncoding();
+        let encoder = new_command_encoder_for_texture(command_buffer, texture, viewport_size, None)?;
+        encoder.setRenderPipelineState(&self.backdrop_glass_pipeline_state);
+        // SAFETY: one BackdropGlassParams, copied, at the slot both shader functions read it from.
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
+            encoder.setFragmentBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
+            encoder.setFragmentTexture_atIndex(Some(&copy), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        }
+        encoder.endEncoding();
         Ok(())
     }
 
