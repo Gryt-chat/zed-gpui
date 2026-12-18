@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
+// Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -27,8 +28,9 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
+use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
 #[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "render-to-image"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::MTLRegion;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
@@ -153,6 +155,8 @@ pub struct MetalRenderer {
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// A mipmapped copy of the frame for large backdrop blurs, made the first time one asks for it.
+    backdrop_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
@@ -451,6 +455,7 @@ impl MetalRenderer {
             sprite_atlas,
             core_video_texture_cache,
             path_intermediate_texture: None,
+            backdrop_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -981,9 +986,10 @@ impl MetalRenderer {
     }
 
     /// Blurs along x from the frame into the path scratch texture, then along y back into the frame.
-    /// Paths are done with the scratch by now: each path batch fills it afresh.
+    /// A large blur first copies the frame into a mipmapped texture and runs at the mip where sigma is
+    /// 2 to 4 texels. Paths are done with the scratch by now: each path batch fills it afresh.
     fn draw_backdrop_blur(
-        &self,
+        &mut self,
         blur: &gpui::BackdropBlur,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
@@ -997,24 +1003,61 @@ impl MetalRenderer {
             ),
         };
         let rect = blur.bounds.intersect(&blur.content_mask.bounds).intersect(&viewport);
-        let Some(scratch) = self.path_intermediate_texture.as_ref() else {
+        let Some(scratch) = self.path_intermediate_texture.clone() else {
             return Ok(());
         };
         if rect.is_empty() {
             return Ok(());
         }
-        let params = |direction: [f32; 2], opacity: f32| BackdropBlurParams {
+        let width = viewport_size.width.0 as usize;
+        let height = viewport_size.height.0 as usize;
+        let levels = (usize::BITS - width.max(height).max(1).leading_zeros()).min(BACKDROP_MAX_LEVELS);
+        let level = backdrop_level(blur.sigma.0, levels);
+        let scale = (1u32 << level) as f32;
+        let source = if level == 0 {
+            texture.retain()
+        } else {
+            let copy = self.backdrop_texture(width, height, levels)?;
+            // A mip texel spans `scale` pixels, so the copy reaches past the rect by two of them.
+            let margin = 2. * scale;
+            let left = (rect.origin.x.0 - margin).floor().max(0.) as usize;
+            let top = (rect.origin.y.0 - margin).floor().max(0.) as usize;
+            let right = ((rect.origin.x.0 + rect.size.width.0 + margin).ceil() as usize).min(width);
+            let bottom = ((rect.origin.y.0 + rect.size.height.0 + margin).ceil() as usize).min(height);
+            let blit = command_buffer.blitCommandEncoder().context("creating blit command encoder")?;
+            // SAFETY: the region lies inside both textures, which have the same size and format.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    texture,
+                    0,
+                    0,
+                    MTLOrigin { x: left, y: top, z: 0 },
+                    MTLSize { width: right - left, height: bottom - top, depth: 1 },
+                    &copy,
+                    0,
+                    0,
+                    MTLOrigin { x: left, y: top, z: 0 },
+                );
+            }
+            blit.generateMipmapsForTexture(&copy);
+            blit.endEncoding();
+            copy
+        };
+        let small = backdrop_level_rect(rect, scale);
+        let params = |rect: Bounds<ScaledPixels>, direction: [f32; 2], opacity: f32| BackdropBlurParams {
             bounds: blur.bounds,
             rect,
             corner_radii: blur.corner_radii,
             viewport: viewport_size,
             direction,
-            sigma: blur.sigma.0,
+            sigma: blur.sigma.0 / scale,
             opacity,
+            scale,
+            small_rect: small,
         };
         for (target, source, params) in [
-            (&**scratch, texture, params([1., 0.], -1.)),
-            (texture, &**scratch, params([0., 1.], blur.opacity)),
+            (&*scratch, &*source, params(small, [1., 0.], -1.)),
+            (texture, &*scratch, params(rect, [0., 1.], blur.opacity)),
         ] {
             let encoder = new_command_encoder_for_texture(command_buffer, target, viewport_size, None)?;
             encoder.setRenderPipelineState(&self.backdrop_blur_pipeline_state);
@@ -1028,6 +1071,28 @@ impl MetalRenderer {
             encoder.endEncoding();
         }
         Ok(())
+    }
+
+    fn backdrop_texture(&mut self, width: usize, height: usize, levels: u32) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        if let Some(texture) = &self.backdrop_texture
+            && texture.width() == width
+            && texture.height() == height
+        {
+            return Ok(texture.clone());
+        }
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: the size is the viewport's, positive here, and the level count fits it.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+            descriptor.setMipmapLevelCount(levels as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let texture = self.device.newTextureWithDescriptor(&descriptor).context("allocating backdrop texture")?;
+        self.backdrop_texture = Some(texture.clone());
+        Ok(texture)
     }
 
     fn draw_paths_to_intermediate(
@@ -1617,6 +1682,31 @@ struct BackdropBlurParams {
     direction: [f32; 2],
     sigma: f32,
     opacity: f32,
+    scale: f32,
+    small_rect: Bounds<ScaledPixels>,
+}
+
+/// The smallest blur that leaves the full-size frame. Under it the blur is the plain two passes.
+const BACKDROP_SIGMA_PER_LEVEL: f32 = 4.0;
+const BACKDROP_MAX_LEVELS: u32 = 6;
+
+fn backdrop_level(sigma: f32, levels: u32) -> u32 {
+    let mut level = 0;
+    while level + 1 < levels && sigma / (1u32 << level) as f32 >= BACKDROP_SIGMA_PER_LEVEL {
+        level += 1;
+    }
+    level
+}
+
+fn backdrop_level_rect(rect: Bounds<ScaledPixels>, scale: f32) -> Bounds<ScaledPixels> {
+    let left = (rect.origin.x.0 / scale).floor();
+    let top = (rect.origin.y.0 / scale).floor();
+    let right = ((rect.origin.x.0 + rect.size.width.0) / scale).ceil();
+    let bottom = ((rect.origin.y.0 + rect.size.height.0) / scale).ceil();
+    Bounds {
+        origin: point(ScaledPixels(left), ScaledPixels(top)),
+        size: size(ScaledPixels(right - left), ScaledPixels(bottom - top)),
+    }
 }
 
 fn new_command_encoder_for_texture(

@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
+// Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
 use std::{
     slice,
     sync::{Arc, OnceLock},
@@ -110,6 +111,30 @@ struct BackdropTargets {
     frame_copy: ID3D11Texture2D,
     frame_copy_srv: Option<ID3D11ShaderResourceView>,
     scratch_rtv: Option<ID3D11RenderTargetView>,
+    levels: u32,
+}
+
+/// The smallest blur that leaves the full-size frame. Under it the blur is the plain two passes.
+const BACKDROP_SIGMA_PER_LEVEL: f32 = 4.0;
+const BACKDROP_MAX_LEVELS: u32 = 6;
+
+fn backdrop_level(sigma: f32, levels: u32) -> u32 {
+    let mut level = 0;
+    while level + 1 < levels && sigma / (1u32 << level) as f32 >= BACKDROP_SIGMA_PER_LEVEL {
+        level += 1;
+    }
+    level
+}
+
+fn backdrop_level_rect(rect: Bounds<ScaledPixels>, scale: f32) -> Bounds<ScaledPixels> {
+    let left = (rect.origin.x.0 / scale).floor();
+    let top = (rect.origin.y.0 / scale).floor();
+    let right = ((rect.origin.x.0 + rect.size.width.0) / scale).ceil();
+    let bottom = ((rect.origin.y.0 + rect.size.height.0) / scale).ceil();
+    Bounds {
+        origin: point(ScaledPixels(left), ScaledPixels(top)),
+        size: size(ScaledPixels(right - left), ScaledPixels(bottom - top)),
+    }
 }
 
 struct DirectXRenderPipelines {
@@ -779,14 +804,14 @@ impl DirectXRenderer {
         )
     }
 
-    /// Copies the blurred rect out of the frame, blurs that along x into the path scratch texture, then
-    /// blurs the scratch along y back into the frame. Paths are done with the scratch by now.
+    /// Copies the blurred rect out of the frame and shrinks it to the mip where sigma is 2 to 4 texels.
+    /// Blurs that along x into the path scratch texture, then along y back into the frame, scaling up.
     fn draw_backdrop_blurs(&mut self, blurs: &[BackdropBlur]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
-        let (frame_copy, frame_copy_srv, scratch_rtv) = {
+        let (frame_copy, frame_copy_srv, scratch_rtv, levels) = {
             let targets = resources.backdrop_targets(&devices.device)?;
-            (targets.frame_copy.clone(), targets.frame_copy_srv.clone(), targets.scratch_rtv.clone())
+            (targets.frame_copy.clone(), targets.frame_copy_srv.clone(), targets.scratch_rtv.clone(), targets.levels)
         };
         let frame = resources.render_target.as_ref().context("render target missing")?;
         let (width, height) = (resources.viewport.Width, resources.viewport.Height);
@@ -800,37 +825,48 @@ impl DirectXRenderer {
             if rect.is_empty() {
                 continue;
             }
+            let level = backdrop_level(blur.sigma.0, levels);
+            let scale = (1u32 << level) as f32;
+            // A mip texel spans `scale` pixels, so the copy reaches past the rect by two of them.
+            let margin = if level == 0 { 0. } else { 2. * scale };
             let copy = D3D11_BOX {
-                left: rect.origin.x.0.floor().max(0.) as u32,
-                top: rect.origin.y.0.floor().max(0.) as u32,
+                left: (rect.origin.x.0 - margin).floor().max(0.) as u32,
+                top: (rect.origin.y.0 - margin).floor().max(0.) as u32,
                 front: 0,
-                right: (rect.origin.x.0 + rect.size.width.0).ceil().min(width) as u32,
-                bottom: (rect.origin.y.0 + rect.size.height.0).ceil().min(height) as u32,
+                right: (rect.origin.x.0 + rect.size.width.0 + margin).ceil().min(width) as u32,
+                bottom: (rect.origin.y.0 + rect.size.height.0 + margin).ceil().min(height) as u32,
                 back: 1,
             };
-            let params = |direction: [f32; 2], opacity: f32| BackdropBlurParams {
+            let small = backdrop_level_rect(rect, scale);
+            let params = |rect: Bounds<ScaledPixels>, direction: [f32; 2], opacity: f32| BackdropBlurParams {
                 bounds: blur.bounds,
                 rect,
                 corner_radii: blur.corner_radii,
                 direction,
-                sigma: blur.sigma.0,
+                sigma: blur.sigma.0 / scale,
                 opacity,
+                scale,
+                small_rect: small,
             };
             // The scratch was last a path sprite's texture, in both stages; it can't be a target while bound.
             unsafe {
                 context.VSSetShaderResources(0, Some(&[None]));
                 context.PSSetShaderResources(0, Some(&[None]));
                 context.CopySubresourceRegion(&frame_copy, 0, copy.left, copy.top, 0, frame, 0, Some(&copy));
+                if level > 0 {
+                    context.GenerateMips(frame_copy_srv.as_ref().context("frame copy view missing")?);
+                }
                 context.PSSetShaderResources(0, Some(slice::from_ref(&frame_copy_srv)));
+                context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
                 context.OMSetRenderTargets(Some(slice::from_ref(&scratch_rtv)), None);
             }
-            self.pipelines.backdrop_blur_across.update_buffer(&devices.device, context, &[params([1., 0.], -1.)])?;
+            self.pipelines.backdrop_blur_across.update_buffer(&devices.device, context, &[params(small, [1., 0.], -1.)])?;
             self.pipelines.backdrop_blur_across.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
             unsafe {
                 context.OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
                 context.PSSetShaderResources(0, Some(slice::from_ref(&resources.path_intermediate_srv)));
             }
-            self.pipelines.backdrop_blur_down.update_buffer(&devices.device, context, &[params([0., 1.], blur.opacity)])?;
+            self.pipelines.backdrop_blur_down.update_buffer(&devices.device, context, &[params(rect, [0., 1.], blur.opacity)])?;
             self.pipelines.backdrop_blur_down.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
             unsafe { context.PSSetShaderResources(0, Some(&[None])) };
         }
@@ -1153,10 +1189,11 @@ impl DirectXResources {
     fn backdrop_targets(&mut self, device: &ID3D11Device) -> Result<&BackdropTargets> {
         if self.backdrop.is_none() {
             let (width, height) = (self.viewport.Width as u32, self.viewport.Height as u32);
-            let (frame_copy, frame_copy_srv) = create_path_intermediate_texture(device, width, height)?;
+            let levels = (u32::BITS - width.max(height).max(1).leading_zeros()).min(BACKDROP_MAX_LEVELS);
+            let (frame_copy, frame_copy_srv) = create_backdrop_texture(device, width, height, levels)?;
             let mut scratch_rtv = None;
             unsafe { device.CreateRenderTargetView(&self.path_intermediate_texture, None, Some(&mut scratch_rtv))? };
-            self.backdrop = Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv });
+            self.backdrop = Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv, levels });
         }
         Ok(self.backdrop.as_ref().unwrap())
     }
@@ -1535,6 +1572,8 @@ struct BackdropBlurParams {
     direction: [f32; 2],
     sigma: f32,
     opacity: f32,
+    scale: f32,
+    small_rect: Bounds<ScaledPixels>,
 }
 
 impl Drop for DirectXRenderer {
@@ -1690,6 +1729,32 @@ fn create_path_intermediate_texture(
     unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut shader_resource_view))? };
 
     Ok((texture, Some(shader_resource_view.unwrap())))
+}
+
+fn create_backdrop_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: levels,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    let texture = texture.context("backdrop texture missing")?;
+    let mut view = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+    Ok((texture, view))
 }
 
 #[inline]

@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
+// Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1279,8 +1280,8 @@ float4 fill_color(Background background,
   return color;
 }
 
-// `backdrop-filter: blur()`, as two passes of a separable Gaussian. The first reads the frame
-// along x into a scratch texture; the second reads that along y back into the frame.
+// `backdrop-filter: blur()`, as two passes of a separable Gaussian. The first reads a mip of the frame
+// along x into a scratch texture; the second reads that along y back into the frame, scaled up.
 struct BackdropBlurParams {
   Bounds_ScaledPixels bounds;
   Bounds_ScaledPixels rect;
@@ -1289,6 +1290,8 @@ struct BackdropBlurParams {
   float2 direction;
   float sigma;
   float opacity;
+  float scale;
+  Bounds_ScaledPixels small_rect;
 };
 
 struct BackdropBlurVertexOutput {
@@ -1312,24 +1315,27 @@ fragment float4 backdrop_blur_fragment(
     BackdropBlurVertexOutput input [[stage_in]],
     constant BackdropBlurParams *params [[buffer(0)]],
     texture2d<float> source [[texture(0)]]) {
-  constexpr sampler nearest(mag_filter::nearest, min_filter::nearest,
-                            address::clamp_to_edge, coord::pixel);
+  constexpr sampler linear(mag_filter::linear, min_filter::linear,
+                           address::clamp_to_edge, coord::pixel);
+  // A negative opacity is the first pass, into scratch.
+  bool across = params->opacity < 0.;
   // Samples stay inside the element, as CSS takes the backdrop at its edge rather than past it.
-  float2 lo = float2(params->rect.origin.x, params->rect.origin.y) + 0.5;
-  float2 hi = lo + float2(params->rect.size.width, params->rect.size.height) - 1.;
+  float2 lo = float2(params->small_rect.origin.x, params->small_rect.origin.y) + 0.5;
+  float2 hi = lo + float2(params->small_rect.size.width, params->small_rect.size.height) - 1.;
+  float2 center = across ? input.position.xy : input.position.xy / params->scale;
+  uint level = uint(round(log2(params->scale)));
   float sigma = max(params->sigma, 0.5);
   int reach = int(ceil(sigma * 3.));
   float4 sum = float4(0.);
   float total = 0.;
   for (int i = -reach; i <= reach; i++) {
     float weight = exp(-0.5 * float(i * i) / (sigma * sigma));
-    float2 at = clamp(input.position.xy + params->direction * float(i), lo, hi);
-    sum += source.sample(nearest, at) * weight;
+    float2 at = clamp(center + params->direction * float(i), lo, hi);
+    sum += (across ? source.read(uint2(floor(at)), level) : source.sample(linear, at)) * weight;
     total += weight;
   }
   float4 color = sum / total;
-  // A negative opacity is the first pass, into scratch.
-  if (params->opacity < 0.) {
+  if (across) {
     return float4(color.rgb, 1.);
   }
   float distance = quad_sdf(input.position.xy, params->bounds, params->corner_radii);
