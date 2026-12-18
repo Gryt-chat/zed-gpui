@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: `backdrop_glass`.
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
@@ -753,6 +754,12 @@ pub trait Styled: Sized {
     /// Blurs what is painted behind this element, as CSS's `backdrop-filter: blur(radius)`.
     fn backdrop_blur(mut self, radius: crate::Pixels) -> Self {
         self.style().backdrop_blur = Some(radius);
+        self
+    }
+
+    /// Puts glass over what is painted behind this element: see [`crate::BackdropGlass`].
+    fn backdrop_glass(mut self, glass: crate::BackdropGlass) -> Self {
+        self.style().backdrop_glass = Some(glass);
         self
     }
 

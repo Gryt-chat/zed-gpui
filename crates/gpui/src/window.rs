@@ -2,6 +2,7 @@
 // Changed by Gryt-chat in 2026: `with_element_scale`.
 // Changed by Gryt-chat in 2026: `paint_image` draws from a halved copy when the picture is drawn small.
 // Changed by Gryt-chat in 2026: drop shadows grow their corners with the spread, as CSS does.
+// Changed by Gryt-chat in 2026: `paint_backdrop_glass`.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -5014,6 +5015,28 @@ impl Window {
             corner_radii: corner_radii.scale(self.scale_factor()),
             sigma: radius.scale(self.scale_factor()),
             opacity,
+            glass: None,
+            scale_factor: self.scale_factor(),
+        };
+        self.next_frame.scene.insert_primitive(blur);
+    }
+
+    /// Paints glass over what is behind `bounds`: see [`crate::BackdropGlass`].
+    pub fn paint_backdrop_glass(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, glass: crate::BackdropGlass) {
+        self.invalidator.debug_assert_paint();
+        let opacity = self.element_opacity();
+        if opacity <= 0. {
+            return;
+        }
+        let blur = crate::BackdropBlur {
+            order: 0,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii.scale(self.scale_factor()),
+            sigma: ScaledPixels(glass.blur * self.scale_factor()),
+            opacity,
+            glass: Some(glass),
+            scale_factor: self.scale_factor(),
         };
         self.next_frame.scene.insert_primitive(blur);
     }

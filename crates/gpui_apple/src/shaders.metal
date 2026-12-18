@@ -1,6 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: macOS underlays.
 // Changed by Gryt-chat in 2026: backdrop blurs, read from a mip of the frame when their radius is large.
-// Changed by Gryt-chat in 2026: images filtered with premultiplied alpha.
+// Changed by Gryt-chat in 2026: images filtered with premultiplied alpha, and backdrop glass ported from glass-effect-webgpu.
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -1362,4 +1362,244 @@ fragment float4 backdrop_blur_fragment(
   }
   float distance = quad_sdf(input.position.xy, params->bounds, params->corner_radii);
   return float4(color.rgb, params->opacity * saturate(0.5 - distance));
+}
+
+// Backdrop glass. Ported from glass-effect-webgpu (github.com/jeantimex/glass-effect-webgpu) by jeantimex,
+// MIT licence: its glass shader, for one rounded rectangle over a mipmapped copy of the frame.
+
+// `BackdropGlassParams` in gpui's glass.rs, field for field. Packed, as the Rust side has no vector alignment.
+struct BackdropGlassParams {
+  packed_float4 bounds;
+  packed_float4 clip;
+  packed_float2 center;
+  packed_float2 half_size;
+  packed_float2 viewport;
+  float radius;
+  float ppp;
+  float shape_reference;
+  float bezel_pixels;
+  float bezel_width;
+  float thickness;
+  float surface;
+  float refractive_index;
+  float scale_ratio;
+  float max_displacement;
+  float magnify;
+  float blur;
+  float blur_opacity;
+  float progressive_blur;
+  float progressive_bands;
+  packed_float4 tint;
+  float specular_opacity;
+  float specular_width;
+  float specular_blur;
+  float specular_angle;
+  float specular_saturation;
+  float specular_layered;
+  float shadow_opacity;
+  float shadow_blur;
+  packed_float2 shadow_offset;
+  float chromatic;
+  float chromatic_strength;
+  float chromatic_base;
+  float opacity;
+  float max_lod;
+};
+
+struct BackdropGlassVertexOutput {
+  float4 position [[position]];
+};
+
+vertex BackdropGlassVertexOutput backdrop_glass_vertex(
+    uint vertex_id [[vertex_id]],
+    constant BackdropGlassParams &g [[buffer(0)]]) {
+  float2 unit = float2(float(vertex_id & 1u), float((vertex_id >> 1) & 1u));
+  float4 bounds = float4(g.bounds);
+  float4 clip = float4(g.clip);
+  float2 lo = max(bounds.xy, clip.xy);
+  float2 hi = max(min(bounds.zw, clip.zw), lo);
+  float2 p = mix(lo, hi, unit) / float2(g.viewport);
+  BackdropGlassVertexOutput out;
+  out.position = float4(p * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+  return out;
+}
+
+// Surface height, x = 0 at the outline and 1 where the bezel ends.
+float glass_surface_height(float x, float surface_type) {
+  int t = int(surface_type);
+  if (t == 0) { return sqrt(1. - pow(1. - x, 2.)); }
+  if (t == 1) { return pow(1. - pow(1. - x, 4.), 0.25); }
+  if (t == 2) { return 1. - sqrt(1. - pow(1. - x, 2.)); }
+  float convex = pow(max(1. - pow(1. - x * 2., 4.), 0.), 0.25);
+  float concave = 1. - sqrt(1. - pow(1. - x, 2.)) + 0.1;
+  float smootherstep = 6. * pow(x, 5.) - 15. * pow(x, 4.) + 10. * pow(x, 3.);
+  return convex * (1. - smootherstep) + concave * smootherstep;
+}
+
+float glass_surface_derivative(float x, float surface_type) {
+  float dx = 0.001;
+  float x1 = max(x - dx, 0.);
+  float x2 = min(x + dx, 1.);
+  return (glass_surface_height(x2, surface_type) - glass_surface_height(x1, surface_type)) / max(x2 - x1, 0.000001);
+}
+
+// Refraction by Snell's law.
+float glass_displacement(float bezel_t, float surface_type, float bezel_width, float glass_thickness, float refractive_index) {
+  float eta = 1. / refractive_index;
+  float height = glass_surface_height(bezel_t, surface_type);
+  float derivative = glass_surface_derivative(bezel_t, surface_type);
+  float magnitude = sqrt(derivative * derivative + 1.);
+  float normal_x = -derivative / magnitude;
+  float normal_y = -1. / magnitude;
+  float dot_ni = normal_y;
+  float k = 1. - eta * eta * (1. - dot_ni * dot_ni);
+  if (k < 0.) {
+    return 0.;
+  }
+  float k_sqrt = sqrt(k);
+  float refracted_x = -(eta * dot_ni + k_sqrt) * normal_x;
+  float refracted_y = eta - (eta * dot_ni + k_sqrt) * normal_y;
+  float remaining_height = height * bezel_width + glass_thickness;
+  if (abs(refracted_y) < 0.001) {
+    return 0.;
+  }
+  return refracted_x * (remaining_height / refracted_y);
+}
+
+float3 glass_adjust_saturation(float3 color, float saturation) {
+  float luminance = dot(color, float3(0.299, 0.587, 0.114));
+  return mix(float3(luminance), color, saturation);
+}
+
+float3 glass_apply_tint(constant BackdropGlassParams &g, float3 color) {
+  float4 tint = float4(g.tint);
+  float tint_luminance = dot(tint.rgb, float3(0.299, 0.587, 0.114));
+  float3 themed = tint_luminance < 0.5 ? clamp(color * 0.9 - float3(0.3), float3(0.), float3(1.))
+                                       : clamp(color * 1.03 + float3(0.2), float3(0.), float3(1.));
+  float3 themed_color = mix(color, themed, tint.a);
+  return mix(themed_color, tint.rgb, tint.a);
+}
+
+float glass_rounded_rect_sdf(float2 p, float2 half_size, float radius) {
+  float2 q = abs(p) - half_size + float2(radius);
+  return length(max(q, float2(0.))) + min(max(q.x, q.y), 0.) - radius;
+}
+
+float glass_shape_sdf(constant BackdropGlassParams &g, float2 p) {
+  return glass_rounded_rect_sdf(p, float2(g.half_size), g.radius);
+}
+
+float2 glass_shape_normal(constant BackdropGlassParams &g, float2 p) {
+  float e = 1.;
+  float dx = glass_shape_sdf(g, p + float2(e, 0.)) - glass_shape_sdf(g, p - float2(e, 0.));
+  float dy = glass_shape_sdf(g, p + float2(0., e)) - glass_shape_sdf(g, p - float2(0., e));
+  float2 normal = float2(dx, dy);
+  float normal_length = length(normal);
+  if (normal_length < 0.001) {
+    return normalize(p + float2(0.001, 0.));
+  }
+  return normal / normal_length;
+}
+
+float glass_specular(constant BackdropGlassParams &g, float distance_from_edge, float2 direction) {
+  float2 specular_dir = float2(cos(g.specular_angle), sin(g.specular_angle));
+  float2 normal_2d = float2(direction.x, -direction.y);
+  float dot_product = abs(dot(normal_2d, specular_dir));
+  float taper = mix(0.08, 1., dot_product * dot_product);
+  float rim_width = max(g.specular_width * taper, 0.001) * g.ppp;
+  float blur_width = max(g.specular_blur * taper, 0.) * g.ppp;
+  float rim_extent = rim_width + blur_width;
+  if (distance_from_edge > rim_extent) {
+    return 0.;
+  }
+  float t = clamp(distance_from_edge / rim_width, 0., 1.);
+  float rim_coefficient = sqrt(1. - (1. - t) * (1. - t));
+  float blur_fade = 1. - smoothstep(rim_width, rim_extent, distance_from_edge);
+  float intensity = dot_product * rim_coefficient * blur_fade;
+  return intensity * intensity;
+}
+
+float glass_progressive_blur(constant BackdropGlassParams &g, float2 to_pixel, float bezel_t) {
+  if (g.progressive_bands > 0.5) {
+    float half_height = g.half_size[1];
+    float normalized_y = clamp((to_pixel.y + half_height) / (half_height * 2.), 0., 1.);
+    float band_width = 0.18;
+    float top_band = 1. - smoothstep(0., band_width, normalized_y);
+    float bottom_band = smoothstep(1. - band_width, 1., normalized_y);
+    return g.blur + g.progressive_blur * 50. * max(top_band, bottom_band);
+  }
+  return g.blur + (1. - bezel_t) * g.progressive_blur * 50.;
+}
+
+// The backdrop at `pixel`, its mip chosen by the blur as glass-effect-webgpu does, mixed over the sharp one.
+float3 glass_background(constant BackdropGlassParams &g, texture2d<float> backdrop, sampler s, float2 pixel, float blur) {
+  float2 uv = pixel / float2(g.viewport);
+  float3 blurred = backdrop.sample(s, uv, level(min(blur * 0.1, g.max_lod))).rgb;
+  float3 original = backdrop.sample(s, uv, level(0.)).rgb;
+  return mix(original, blurred, g.blur_opacity);
+}
+
+float2 glass_magnify(constant BackdropGlassParams &g, float2 pixel, float2 center) {
+  if (abs(g.magnify) < 0.001) {
+    return pixel;
+  }
+  return pixel - (pixel - center) * (g.magnify / g.shape_reference);
+}
+
+fragment float4 backdrop_glass_fragment(
+    BackdropGlassVertexOutput input [[stage_in]],
+    constant BackdropGlassParams &g [[buffer(0)]],
+    texture2d<float> backdrop [[texture(0)]]) {
+  constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
+  float2 pixel = input.position.xy;
+  float4 clip = float4(g.clip);
+  if (pixel.x < clip.x || pixel.y < clip.y || pixel.x > clip.z || pixel.y > clip.w) {
+    discard_fragment();
+  }
+  float2 glass_center = float2(g.center);
+  float2 to_pixel = pixel - glass_center;
+  float distance_from_edge = -glass_shape_sdf(g, to_pixel);
+
+  float shadow_alpha = 0.;
+  if (g.shadow_opacity > 0. && distance_from_edge < 0.5) {
+    float2 shadow_center = glass_center + float2(g.shadow_offset);
+    float shadow_edge = -glass_shape_sdf(g, pixel - shadow_center);
+    shadow_alpha = smoothstep(-g.shadow_blur, g.shadow_blur * 0.5, shadow_edge) * g.shadow_opacity;
+  }
+  float coverage = saturate(distance_from_edge + 0.5);
+  if (coverage <= 0.) {
+    return float4(0., 0., 0., shadow_alpha * g.opacity);
+  }
+  distance_from_edge = max(distance_from_edge, 0.);
+
+  float2 magnified_pixel = glass_magnify(g, pixel, glass_center);
+  float3 color;
+  if (distance_from_edge >= g.bezel_pixels) {
+    color = glass_background(g, backdrop, s, magnified_pixel, glass_progressive_blur(g, to_pixel, 1.));
+    color = glass_apply_tint(g, color);
+  } else {
+    float bezel_t = distance_from_edge / g.bezel_pixels;
+    float raw_displacement = glass_displacement(bezel_t, g.surface, g.bezel_width, g.thickness, g.refractive_index)
+        * g.scale_ratio * 0.5;
+    float displacement = min(raw_displacement, g.bezel_pixels * g.max_displacement);
+    float2 direction = glass_shape_normal(g, to_pixel);
+    float progressive_blur = glass_progressive_blur(g, to_pixel, bezel_t);
+    if (g.chromatic > 0.5) {
+      float aberration_amount = displacement * g.chromatic_strength * g.chromatic_base;
+      color.r = glass_background(g, backdrop, s, magnified_pixel - direction * (displacement - aberration_amount), progressive_blur).r;
+      color.g = glass_background(g, backdrop, s, magnified_pixel - direction * displacement, progressive_blur).g;
+      color.b = glass_background(g, backdrop, s, magnified_pixel - direction * (displacement + aberration_amount), progressive_blur).b;
+    } else {
+      color = glass_background(g, backdrop, s, magnified_pixel - direction * displacement, progressive_blur);
+    }
+    color = glass_apply_tint(g, color);
+    float specular_intensity = glass_specular(g, distance_from_edge, direction);
+    if (g.specular_layered < 0.5) {
+      color = mix(color, glass_adjust_saturation(color, g.specular_saturation), specular_intensity);
+    }
+    color = mix(color, float3(1.), specular_intensity * g.specular_opacity);
+  }
+  // The glass over its own shadow, as one straight-alpha colour.
+  float a = coverage + shadow_alpha * (1. - coverage);
+  return float4(saturate(color) * coverage / max(a, 0.0001), a * g.opacity);
 }

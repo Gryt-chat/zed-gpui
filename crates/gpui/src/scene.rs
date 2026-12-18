@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
 // Changed by Gryt-chat in 2026: element scale, applied as primitives are inserted.
+// Changed by Gryt-chat in 2026: backdrop glass.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
@@ -966,6 +967,10 @@ pub struct BackdropBlur {
     pub sigma: ScaledPixels,
     /// The element's opacity: the blurred backdrop is mixed over the sharp one by it.
     pub opacity: f32,
+    /// Glass in place of the plain blur, with its lengths in logical pixels.
+    pub glass: Option<crate::BackdropGlass>,
+    /// Device pixels per logical pixel, for the glass.
+    pub scale_factor: f32,
 }
 
 impl From<BackdropBlur> for Primitive {
