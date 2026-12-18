@@ -1527,10 +1527,24 @@ float glass_progressive_blur(BackdropGlassParams g, float2 to_pixel, float bezel
     return g.blur + (1.0 - bezel_t) * g.progressive_blur * 50.0;
 }
 
+// One tap snaps to the mip's grid, so edges jump and blocks show; 3x3 binomial taps a level lower blur as much without them.
+float3 glass_blurred(BackdropGlassParams g, float2 uv, float lod) {
+    if (lod < 1.0) return t_sprite.SampleLevel(s_backdrop_glass, uv, lod).rgb;
+    float2 step = exp2(lod - 1.0) / g.viewport;
+    float3 sum = float3(0.0, 0.0, 0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float w = (2.0 - abs(float(x))) * (2.0 - abs(float(y)));
+            sum += w * t_sprite.SampleLevel(s_backdrop_glass, uv + float2(x, y) * step, lod - 1.0).rgb;
+        }
+    }
+    return sum / 16.0;
+}
+
 // The backdrop at `pixel`, its mip chosen by the blur as glass-effect-webgpu does, mixed over the sharp one.
 float3 glass_background(BackdropGlassParams g, float2 pixel, float blur) {
     float2 uv = pixel / g.viewport;
-    float3 blurred = t_sprite.SampleLevel(s_backdrop_glass, uv, min(blur * 0.1, g.max_lod)).rgb;
+    float3 blurred = glass_blurred(g, uv, min(blur * 0.1, g.max_lod));
     float3 original = t_sprite.SampleLevel(s_backdrop_glass, uv, 0.0).rgb;
     return lerp(original, blurred, g.blur_opacity);
 }
