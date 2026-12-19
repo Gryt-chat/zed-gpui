@@ -5,7 +5,7 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
+    AtlasTextureId, Background, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, Path, Point,
     PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support", feature = "render-to-image"))]
@@ -159,6 +159,7 @@ pub struct MetalRenderer {
     path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// A mipmapped copy of the frame for large backdrop blurs, made the first time one asks for it.
     backdrop_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    glass_blur_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
@@ -467,6 +468,7 @@ impl MetalRenderer {
             core_video_texture_cache,
             path_intermediate_texture: None,
             backdrop_texture: None,
+            glass_blur_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1130,10 +1132,54 @@ impl MetalRenderer {
                 MTLOrigin { x: x0, y: y0, z: 0 },
             );
         }
-        if lod > 0 {
+        let gaussian = params.blur >= GLASS_GAUSSIAN_FROM;
+        let sigma = glass_sigma(params.blur);
+        let level = if gaussian { backdrop_level(sigma, levels) } else { 0 };
+        if lod.max(level) > 0 {
             blit.generateMipmapsForTexture(&copy);
         }
         blit.endEncoding();
+        let blurred = if gaussian {
+            let Some(scratch) = self.path_intermediate_texture.clone() else {
+                return Ok(());
+            };
+            let target = self.glass_blur_texture(width, height)?;
+            let scale = (1u32 << level) as f32;
+            let region = Bounds {
+                origin: point(ScaledPixels(x0 as f32), ScaledPixels(y0 as f32)),
+                size: size(ScaledPixels((x1 - x0) as f32), ScaledPixels((y1 - y0) as f32)),
+            };
+            let small = backdrop_level_rect(region, scale);
+            let pass = |rect: Bounds<ScaledPixels>, direction: [f32; 2], opacity: f32| BackdropBlurParams {
+                bounds: region,
+                rect,
+                corner_radii: Corners::default(),
+                viewport: viewport_size,
+                direction,
+                sigma: sigma / scale,
+                opacity,
+                scale,
+                small_rect: small,
+            };
+            for (into, from, params) in [
+                (&*scratch, &*copy, pass(small, [1., 0.], -1.)),
+                (&*target, &*scratch, pass(region, [0., 1.], 1.)),
+            ] {
+                let encoder = new_command_encoder_for_texture(command_buffer, into, viewport_size, None)?;
+                encoder.setRenderPipelineState(&self.backdrop_blur_pipeline_state);
+                // SAFETY: one BackdropBlurParams, copied, at the slot both shader functions read it from.
+                unsafe {
+                    encoder.setVertexBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
+                    encoder.setFragmentBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
+                    encoder.setFragmentTexture_atIndex(Some(from), 0);
+                    encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+                }
+                encoder.endEncoding();
+            }
+            target
+        } else {
+            copy.clone()
+        };
         let encoder = new_command_encoder_for_texture(command_buffer, texture, viewport_size, None)?;
         encoder.setRenderPipelineState(&self.backdrop_glass_pipeline_state);
         // SAFETY: one BackdropGlassParams, copied, at the slot both shader functions read it from.
@@ -1141,10 +1187,23 @@ impl MetalRenderer {
             encoder.setVertexBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
             encoder.setFragmentBytes_length_atIndex(ptr::NonNull::from(&params).cast(), mem::size_of_val(&params), 0);
             encoder.setFragmentTexture_atIndex(Some(&copy), 0);
+            encoder.setFragmentTexture_atIndex(Some(&blurred), 1);
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
         encoder.endEncoding();
         Ok(())
+    }
+
+    fn glass_blur_texture(&mut self, width: usize, height: usize) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        if let Some(texture) = &self.glass_blur_texture
+            && texture.width() == width
+            && texture.height() == height
+        {
+            return Ok(texture.clone());
+        }
+        let texture = new_backdrop_texture(&self.device, width, height, 1)?;
+        self.glass_blur_texture = Some(texture.clone());
+        Ok(texture)
     }
 
     fn backdrop_texture(&mut self, width: usize, height: usize, levels: u32) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
@@ -1154,17 +1213,7 @@ impl MetalRenderer {
         {
             return Ok(texture.clone());
         }
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: the size is the viewport's, positive here, and the level count fits it.
-        unsafe {
-            descriptor.setWidth(width);
-            descriptor.setHeight(height);
-            descriptor.setMipmapLevelCount(levels as usize);
-        }
-        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        descriptor.setStorageMode(MTLStorageMode::Private);
-        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        let texture = self.device.newTextureWithDescriptor(&descriptor).context("allocating backdrop texture")?;
+        let texture = new_backdrop_texture(&self.device, width, height, levels)?;
         self.backdrop_texture = Some(texture.clone());
         Ok(texture)
     }
@@ -1763,6 +1812,33 @@ struct BackdropBlurParams {
 /// The smallest blur that leaves the full-size frame. Under it the blur is the plain two passes.
 const BACKDROP_SIGMA_PER_LEVEL: f32 = 4.0;
 const BACKDROP_MAX_LEVELS: u32 = 6;
+
+/// A glass blur under this is drawn from the frame's mips alone.
+const GLASS_GAUSSIAN_FROM: f32 = 2.0;
+
+/// The Gaussian sigma, in pixels, that matches the mip blur `blur * 0.1` used to stand for.
+fn glass_sigma(blur: f32) -> f32 {
+    0.44 * (blur * 0.1).exp2()
+}
+
+fn new_backdrop_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    width: usize,
+    height: usize,
+    levels: u32,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: the size is the viewport's, positive here, and the level count fits it.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+        descriptor.setMipmapLevelCount(levels as usize);
+    }
+    descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    device.newTextureWithDescriptor(&descriptor).context("allocating backdrop texture")
+}
 
 fn backdrop_level(sigma: f32, levels: u32) -> u32 {
     let mut level = 0;
