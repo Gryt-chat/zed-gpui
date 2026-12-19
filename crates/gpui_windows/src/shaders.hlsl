@@ -1407,6 +1407,8 @@ struct BackdropGlassVertexOutput {
 
 StructuredBuffer<BackdropGlassParams> backdrop_glasses: register(t1);
 SamplerState s_backdrop_glass: register(s1);
+// The backdrop already Gaussian-blurred at `blur`, which the renderer fills when blur is 2 or more.
+Texture2D<float4> t_glass_blur: register(t2);
 
 BackdropGlassVertexOutput backdrop_glass_vertex(uint vertex_id: SV_VertexID, uint glass_id: SV_InstanceID) {
     BackdropGlassParams g = backdrop_glasses[glass_id];
@@ -1544,7 +1546,17 @@ float3 glass_blurred(BackdropGlassParams g, float2 uv, float lod) {
 // The backdrop at `pixel`, its mip chosen by the blur as glass-effect-webgpu does, mixed over the sharp one.
 float3 glass_background(BackdropGlassParams g, float2 pixel, float blur) {
     float2 uv = pixel / g.viewport;
-    float3 blurred = glass_blurred(g, uv, min(blur * 0.1, g.max_lod));
+    float3 blurred;
+    if (g.blur < 2.0) {
+        blurred = glass_blurred(g, uv, min(blur * 0.1, g.max_lod));
+    } else {
+        blurred = t_glass_blur.SampleLevel(s_backdrop_glass, uv, 0.0).rgb;
+        // Progressive blur past the base still comes from the mips, faded in over the extra.
+        if (blur > g.blur + 0.5) {
+            float t = saturate((blur - g.blur) / max(g.progressive_blur * 50.0, 1.0));
+            blurred = lerp(blurred, glass_blurred(g, uv, min(blur * 0.1, g.max_lod)), t);
+        }
+    }
     float3 original = t_sprite.SampleLevel(s_backdrop_glass, uv, 0.0).rgb;
     return lerp(original, blurred, g.blur_opacity);
 }

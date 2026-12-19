@@ -1546,9 +1546,20 @@ float3 glass_blurred(constant BackdropGlassParams &g, texture2d<float> backdrop,
 }
 
 // The backdrop at `pixel`, its mip chosen by the blur as glass-effect-webgpu does, mixed over the sharp one.
-float3 glass_background(constant BackdropGlassParams &g, texture2d<float> backdrop, sampler s, float2 pixel, float blur) {
+// `gaussian` is the backdrop already Gaussian-blurred at g.blur, which the renderer fills when that is 2 or more.
+float3 glass_background(constant BackdropGlassParams &g, texture2d<float> backdrop, texture2d<float> gaussian, sampler s, float2 pixel, float blur) {
   float2 uv = pixel / float2(g.viewport);
-  float3 blurred = glass_blurred(g, backdrop, s, uv, min(blur * 0.1, g.max_lod));
+  float3 blurred;
+  if (g.blur < 2.) {
+    blurred = glass_blurred(g, backdrop, s, uv, min(blur * 0.1, g.max_lod));
+  } else {
+    blurred = gaussian.sample(s, uv, level(0.)).rgb;
+    // Progressive blur past the base still comes from the mips, faded in over the extra.
+    if (blur > g.blur + 0.5) {
+      float t = saturate((blur - g.blur) / max(g.progressive_blur * 50., 1.));
+      blurred = mix(blurred, glass_blurred(g, backdrop, s, uv, min(blur * 0.1, g.max_lod)), t);
+    }
+  }
   float3 original = backdrop.sample(s, uv, level(0.)).rgb;
   return mix(original, blurred, g.blur_opacity);
 }
@@ -1563,7 +1574,8 @@ float2 glass_magnify(constant BackdropGlassParams &g, float2 pixel, float2 cente
 fragment float4 backdrop_glass_fragment(
     BackdropGlassVertexOutput input [[stage_in]],
     constant BackdropGlassParams &g [[buffer(0)]],
-    texture2d<float> backdrop [[texture(0)]]) {
+    texture2d<float> backdrop [[texture(0)]],
+    texture2d<float> gaussian [[texture(1)]]) {
   constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
   float2 pixel = input.position.xy;
   float4 clip = float4(g.clip);
@@ -1589,7 +1601,7 @@ fragment float4 backdrop_glass_fragment(
   float2 magnified_pixel = glass_magnify(g, pixel, glass_center);
   float3 color;
   if (distance_from_edge >= g.bezel_pixels) {
-    color = glass_background(g, backdrop, s, magnified_pixel, glass_progressive_blur(g, to_pixel, 1.));
+    color = glass_background(g, backdrop, gaussian, s, magnified_pixel, glass_progressive_blur(g, to_pixel, 1.));
     color = glass_apply_tint(g, color);
   } else {
     float bezel_t = distance_from_edge / g.bezel_pixels;
@@ -1600,11 +1612,11 @@ fragment float4 backdrop_glass_fragment(
     float progressive_blur = glass_progressive_blur(g, to_pixel, bezel_t);
     if (g.chromatic > 0.5) {
       float aberration_amount = displacement * g.chromatic_strength * g.chromatic_base;
-      color.r = glass_background(g, backdrop, s, magnified_pixel - direction * (displacement - aberration_amount), progressive_blur).r;
-      color.g = glass_background(g, backdrop, s, magnified_pixel - direction * displacement, progressive_blur).g;
-      color.b = glass_background(g, backdrop, s, magnified_pixel - direction * (displacement + aberration_amount), progressive_blur).b;
+      color.r = glass_background(g, backdrop, gaussian, s, magnified_pixel - direction * (displacement - aberration_amount), progressive_blur).r;
+      color.g = glass_background(g, backdrop, gaussian, s, magnified_pixel - direction * displacement, progressive_blur).g;
+      color.b = glass_background(g, backdrop, gaussian, s, magnified_pixel - direction * (displacement + aberration_amount), progressive_blur).b;
     } else {
-      color = glass_background(g, backdrop, s, magnified_pixel - direction * displacement, progressive_blur);
+      color = glass_background(g, backdrop, gaussian, s, magnified_pixel - direction * displacement, progressive_blur);
     }
     color = glass_apply_tint(g, color);
     float specular_intensity = glass_specular(g, distance_from_edge, direction);
