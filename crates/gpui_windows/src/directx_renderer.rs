@@ -113,6 +113,16 @@ struct BackdropTargets {
     frame_copy_srv: Option<ID3D11ShaderResourceView>,
     scratch_rtv: Option<ID3D11RenderTargetView>,
     levels: u32,
+    glass_blur_srv: Option<ID3D11ShaderResourceView>,
+    glass_blur_rtv: Option<ID3D11RenderTargetView>,
+}
+
+/// A glass blur under this is drawn from the frame's mips alone.
+const GLASS_GAUSSIAN_FROM: f32 = 2.0;
+
+/// The Gaussian sigma, in pixels, that matches the mip blur `blur * 0.1` used to stand for.
+fn glass_sigma(blur: f32) -> f32 {
+    0.44 * (blur * 0.1).exp2()
 }
 
 /// The smallest blur that leaves the full-size frame. Under it the blur is the plain two passes.
@@ -812,9 +822,16 @@ impl DirectXRenderer {
     fn draw_backdrop_blurs(&mut self, blurs: &[BackdropBlur]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
-        let (frame_copy, frame_copy_srv, scratch_rtv, levels) = {
+        let (frame_copy, frame_copy_srv, scratch_rtv, levels, glass_blur_srv, glass_blur_rtv) = {
             let targets = resources.backdrop_targets(&devices.device)?;
-            (targets.frame_copy.clone(), targets.frame_copy_srv.clone(), targets.scratch_rtv.clone(), targets.levels)
+            (
+                targets.frame_copy.clone(),
+                targets.frame_copy_srv.clone(),
+                targets.scratch_rtv.clone(),
+                targets.levels,
+                targets.glass_blur_srv.clone(),
+                targets.glass_blur_rtv.clone(),
+            )
         };
         let frame = resources.render_target.as_ref().context("render target missing")?;
         let (width, height) = (resources.viewport.Width, resources.viewport.Height);
@@ -842,20 +859,64 @@ impl DirectXRenderer {
                 if copy.right <= copy.left || copy.bottom <= copy.top {
                     continue;
                 }
+                let gaussian = params.blur >= GLASS_GAUSSIAN_FROM;
+                let sigma = glass_sigma(params.blur);
+                let level = if gaussian { backdrop_level(sigma, levels) } else { 0 };
                 unsafe {
                     context.VSSetShaderResources(0, Some(&[None]));
                     context.PSSetShaderResources(0, Some(&[None]));
+                    context.PSSetShaderResources(2, Some(&[None]));
                     context.CopySubresourceRegion(&frame_copy, 0, copy.left, copy.top, 0, frame, 0, Some(&copy));
-                    if lod > 0 {
+                    if lod.max(level) > 0 {
                         context.GenerateMips(frame_copy_srv.as_ref().context("frame copy view missing")?);
                     }
+                }
+                if gaussian {
+                    let scale = (1u32 << level) as f32;
+                    let region = Bounds {
+                        origin: point(ScaledPixels(copy.left as f32), ScaledPixels(copy.top as f32)),
+                        size: size(ScaledPixels((copy.right - copy.left) as f32), ScaledPixels((copy.bottom - copy.top) as f32)),
+                    };
+                    let small = backdrop_level_rect(region, scale);
+                    let pass = |rect: Bounds<ScaledPixels>, direction: [f32; 2], opacity: f32| BackdropBlurParams {
+                        bounds: region,
+                        rect,
+                        corner_radii: Corners::default(),
+                        direction,
+                        sigma: sigma / scale,
+                        opacity,
+                        scale,
+                        small_rect: small,
+                    };
+                    unsafe {
+                        context.PSSetShaderResources(0, Some(slice::from_ref(&frame_copy_srv)));
+                        context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+                        context.OMSetRenderTargets(Some(slice::from_ref(&scratch_rtv)), None);
+                    }
+                    self.pipelines.backdrop_blur_across.update_buffer(&devices.device, context, &[pass(small, [1., 0.], -1.)])?;
+                    self.pipelines.backdrop_blur_across.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+                    unsafe {
+                        context.OMSetRenderTargets(Some(slice::from_ref(&glass_blur_rtv)), None);
+                        context.PSSetShaderResources(0, Some(slice::from_ref(&resources.path_intermediate_srv)));
+                    }
+                    self.pipelines.backdrop_blur_down.update_buffer(&devices.device, context, &[pass(region, [0., 1.], 1.)])?;
+                    self.pipelines.backdrop_blur_down.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
+                    unsafe { context.PSSetShaderResources(0, Some(&[None])) };
+                }
+                unsafe {
                     context.OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
                     context.PSSetShaderResources(0, Some(slice::from_ref(&frame_copy_srv)));
+                    if gaussian {
+                        context.PSSetShaderResources(2, Some(slice::from_ref(&glass_blur_srv)));
+                    }
                     context.PSSetSamplers(1, Some(slice::from_ref(&self.globals.clamp_sampler)));
                 }
                 self.pipelines.backdrop_glass.update_buffer(&devices.device, context, &[params])?;
                 self.pipelines.backdrop_glass.draw(context, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 1)?;
-                unsafe { context.PSSetShaderResources(0, Some(&[None])) };
+                unsafe {
+                    context.PSSetShaderResources(0, Some(&[None]));
+                    context.PSSetShaderResources(2, Some(&[None]));
+                }
                 continue;
             }
             let rect = blur.bounds.intersect(&blur.content_mask.bounds).intersect(&viewport);
@@ -1230,7 +1291,10 @@ impl DirectXResources {
             let (frame_copy, frame_copy_srv) = create_backdrop_texture(device, width, height, levels)?;
             let mut scratch_rtv = None;
             unsafe { device.CreateRenderTargetView(&self.path_intermediate_texture, None, Some(&mut scratch_rtv))? };
-            self.backdrop = Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv, levels });
+            let (glass_blur, glass_blur_srv) = create_backdrop_texture(device, width, height, 1)?;
+            let mut glass_blur_rtv = None;
+            unsafe { device.CreateRenderTargetView(&glass_blur, None, Some(&mut glass_blur_rtv))? };
+            self.backdrop = Some(BackdropTargets { frame_copy, frame_copy_srv, scratch_rtv, levels, glass_blur_srv, glass_blur_rtv });
         }
         Ok(self.backdrop.as_ref().unwrap())
     }
