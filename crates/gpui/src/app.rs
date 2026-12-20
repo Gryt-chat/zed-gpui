@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: has_asset is available outside tests, so a cache can check before evicting.
 use scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
@@ -3128,7 +3129,6 @@ impl App {
 
     /// Check whether an asset is present in GPUI's cache (loading or loaded),
     /// without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn has_asset<A: Asset>(&self, source: &A::Source) -> bool {
         let asset_id = (TypeId::of::<A>(), hash(source));
         self.loading_assets.contains_key(&asset_id)

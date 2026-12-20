@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: is_asset_cached is available outside tests, so a cache can check before evicting.
 mod app_menu;
 mod keyboard;
 mod keystroke;
@@ -3500,7 +3501,6 @@ impl Image {
 
     /// Check whether this image is present in GPUI's asset cache (loading or
     /// loaded), without fetching it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn is_asset_cached(self: &Arc<Self>, cx: &App) -> bool {
         ImageSource::Image(self.clone()).is_asset_cached(cx)
     }
