@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: an SVG's <image href> never reads a local file, only data: URLs.
 use crate::{
     AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
     swap_rgba_pa_to_bgra,
@@ -177,6 +178,11 @@ impl SvgRenderer {
             font_resolver: usvg::FontResolver {
                 select_font: font_resolver,
                 select_fallback: fallback_selection,
+            },
+            // Rendered SVGs can come from strangers; usvg's default reads any path an href names.
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
             },
             ..Default::default()
         };
@@ -361,6 +367,41 @@ mod tests {
     const IBM_PLEX_REGULAR: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+
+    const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn an_image_href_never_reads_a_local_file() -> Result<()> {
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 248,
+            207, 80, 15, 0, 3, 134, 1, 128, 90, 52, 125, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ];
+        let path = std::env::temp_dir().join("gpui-svg-href-test.png");
+        std::fs::write(&path, png)?;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let local = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image href="{}" width="4" height="4"/></svg>"#,
+            path.display()
+        );
+        let parsed = renderer.parse_svg(local.as_bytes())?;
+        std::fs::remove_file(&path).ok();
+        assert!(
+            parsed.0.root().children().is_empty(),
+            "the local file was read"
+        );
+
+        let inline = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image href="data:image/png;base64,{ONE_PIXEL_PNG}" width="4" height="4"/></svg>"#
+        );
+        let parsed = renderer.parse_svg(inline.as_bytes())?;
+        assert!(
+            !parsed.0.root().children().is_empty(),
+            "a data: URL still draws"
+        );
+        Ok(())
+    }
 
     #[test]
     fn renders_parsed_svg_at_requested_size() -> Result<()> {
