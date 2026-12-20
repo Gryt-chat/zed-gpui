@@ -100,6 +100,18 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
     static SIZENWSE: OnceLock<SafeCursor> = OnceLock::new();
     static SIZENESW: OnceLock<SafeCursor> = OnceLock::new();
     static NO: OnceLock<SafeCursor> = OnceLock::new();
+    static OPEN_HAND: OnceLock<SafeCursor> = OnceLock::new();
+    static CLOSED_HAND: OnceLock<SafeCursor> = OnceLock::new();
+    let drawn = match style {
+        CursorStyle::OpenHand => Some((&OPEN_HAND, &include_bytes!("../resources/cursor-open-hand.png")[..])),
+        CursorStyle::ClosedHand => Some((&CLOSED_HAND, &include_bytes!("../resources/cursor-closed-hand.png")[..])),
+        _ => None,
+    };
+    if let Some((lock, png)) = drawn {
+        return Some(*(*lock.get_or_init(|| {
+            hand_cursor(png).unwrap_or_else(|| load_cursor(CursorStyle::PointingHand).unwrap_or_default()).into()
+        })));
+    }
     let (lock, name) = match style {
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (&IBEAM, IDC_IBEAM),
         CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
@@ -128,6 +140,36 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
             .into()
         })),
     )
+}
+
+// Windows has no grab cursor, so the hands are drawn at the system cursor size from a 128 px source.
+fn hand_cursor(png: &[u8]) -> Option<HCURSOR> {
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    let size = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(32, 128) as u32;
+    let mut bgra = image::load_from_memory(png)
+        .log_err()?
+        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+        .to_rgba8()
+        .into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let mask = vec![0u8; size.div_ceil(16) as usize * 2 * size as usize];
+    unsafe {
+        let color = CreateBitmap(size as i32, size as i32, 1, 32, Some(bgra.as_ptr().cast()));
+        let mono = CreateBitmap(size as i32, size as i32, 1, 1, Some(mask.as_ptr().cast()));
+        let info = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: size * 15 / 32,
+            yHotspot: size * 15 / 32,
+            hbmMask: mono,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info).log_err();
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mono.into());
+        icon.map(|icon| HCURSOR(icon.0))
+    }
 }
 
 pub(crate) fn autoscroll_cursor() -> HCURSOR {
