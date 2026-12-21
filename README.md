@@ -51,4 +51,6 @@ gpui = { git = "https://github.com/Gryt-chat/zed-gpui", rev = "<commit>" }
 
 GPUI is Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), and every file we changed is marked as changed, as Apache-2.0 asks. The rest of the Zed tree keeps Zed's licenses.
 
+Backdrop glass is ported from glass-effect-webgpu, which is MIT. Its notice is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 Zed and the Zed logo belong to Zed Industries. This fork isn't affiliated with them.
