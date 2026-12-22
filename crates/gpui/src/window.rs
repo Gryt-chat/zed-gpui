@@ -6096,7 +6096,10 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+                // Gryt-chat: a glide step replays where its wheel turned; the pointer may have moved on.
+                if scroll_wheel.source != crate::ScrollSource::WheelGlide {
+                    self.mouse_position = scroll_wheel.position;
+                }
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
             }
@@ -6390,7 +6393,11 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        let at = event
+            .downcast_ref::<crate::ScrollEvent>()
+            .filter(|e| e.source == crate::ScrollSource::WheelGlide)
+            .map_or(self.mouse_position(), |e| e.position);
+        self.mouse_hit_test = self.rendered_frame.hit_test(at);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
