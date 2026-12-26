@@ -263,6 +263,14 @@ float2 to_tile_position(float2 unit_vertex, AtlasTile tile) {
     return (float2(tile.bounds.origin) + unit_vertex * float2(tile.bounds.size)) / atlas_size;
 }
 
+// An element scale gives sprites fractional sizes, where plain filtering reads the neighbouring tile at the edges.
+float4 to_tile_limits(AtlasTile tile) {
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 origin = float2(tile.bounds.origin);
+    return float4(origin + 0.5, origin + float2(tile.bounds.size) - 0.5) / atlas_size.xyxy;
+}
+
 // Selects corner radius based on quadrant.
 float pick_corner_radius(float2 center_to_point, Corners corner_radii) {
     if (center_to_point.x < 0.) {
@@ -1152,6 +1160,7 @@ struct MonochromeSprite {
 struct MonochromeSpriteVertexOutput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
+    nointerpolation float4 tile_limits: TEXCOORD0;
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance;
 };
@@ -1159,6 +1168,7 @@ struct MonochromeSpriteVertexOutput {
 struct MonochromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
+    nointerpolation float4 tile_limits: TEXCOORD0;
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance;
 };
@@ -1178,13 +1188,14 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
     MonochromeSpriteVertexOutput output;
     output.position = device_position;
     output.tile_position = tile_position;
+    output.tile_limits = to_tile_limits(sprite.tile);
     output.color = color;
     output.clip_distance = clip_distance;
     return output;
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
-    float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
+    float sample = t_sprite.Sample(s_sprite, clamp(input.tile_position, input.tile_limits.xy, input.tile_limits.zw)).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
     return float4(input.color.rgb, input.color.a * alpha_corrected);
 }
@@ -1194,7 +1205,7 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
 }
 
 SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
-    float3 sample = t_sprite.Sample(s_sprite, input.tile_position).rgb;
+    float3 sample = t_sprite.Sample(s_sprite, clamp(input.tile_position, input.tile_limits.xy, input.tile_limits.zw)).rgb;
     if (is_bgr) {
         sample = sample.bgr;
     }
