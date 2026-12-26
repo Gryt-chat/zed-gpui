@@ -19,6 +19,7 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds_ScaledPixels bo
 
 float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
                         constant Size_DevicePixels *atlas_size);
+float4 to_tile_limits(AtlasTile tile, constant Size_DevicePixels *atlas_size);
 float4 distance_from_clip_rect(float2 unit_vertex, Bounds_ScaledPixels bounds,
                                Bounds_ScaledPixels clip_bounds);
 float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
@@ -624,6 +625,7 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
 struct MonochromeSpriteVertexOutput {
   float4 position [[position]];
   float2 tile_position;
+  float4 tile_limits [[flat]];
   float4 color [[flat]];
   float4 clip_distance;
 };
@@ -631,6 +633,7 @@ struct MonochromeSpriteVertexOutput {
 struct MonochromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;
+  float4 tile_limits [[flat]];
   float4 color [[flat]];
   float4 clip_distance;
 };
@@ -654,6 +657,7 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
   return MonochromeSpriteVertexOutput{
       device_position,
       tile_position,
+      to_tile_limits(sprite.tile, atlas_size),
       color,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
@@ -669,7 +673,8 @@ fragment float4 monochrome_sprite_fragment(
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
   float4 sample =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+      atlas_texture.sample(atlas_texture_sampler,
+                           clamp(input.tile_position, input.tile_limits.xy, input.tile_limits.zw));
   float4 color = input.color;
   color.a *= sample.a;
   return color;
@@ -1063,6 +1068,14 @@ float2 to_tile_position(float2 unit_vertex, AtlasTile tile,
   float2 tile_size = float2(tile.bounds.size.width, tile.bounds.size.height);
   return (tile_origin + unit_vertex * tile_size) /
          float2((float)atlas_size->width, (float)atlas_size->height);
+}
+
+// An element scale gives sprites fractional sizes, where plain filtering reads the neighbouring tile at the edges.
+float4 to_tile_limits(AtlasTile tile, constant Size_DevicePixels *atlas_size) {
+  float2 origin = float2(tile.bounds.origin.x, tile.bounds.origin.y);
+  float2 tile_size = float2(tile.bounds.size.width, tile.bounds.size.height);
+  return float4(origin + 0.5, origin + tile_size - 0.5) /
+         float2((float)atlas_size->width, (float)atlas_size->height).xyxy;
 }
 
 // Selects corner radius based on quadrant.

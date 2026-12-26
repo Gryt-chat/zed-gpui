@@ -2329,6 +2329,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::PlatformAtlas as _;
     use objc2_core_foundation::{CFDictionary, CFType};
     use objc2_core_video::{
         CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
@@ -2552,5 +2553,50 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn a_scaled_sprite_stays_inside_its_atlas_tile() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let tile_size = size(DevicePixels(16), DevicePixels(16));
+        let tiles = (0..9)
+            .map(|index| {
+                let key = gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: index.to_string().into(),
+                    size: tile_size,
+                });
+                let coverage = if index % 2 == 0 { 255 } else { 0 };
+                renderer.sprite_atlas().get_or_insert_with(key, &mut || {
+                    Ok(Some((tile_size, vec![coverage; 256].into())))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut scene = Scene::default();
+        for (index, tile) in tiles.into_iter().flatten().enumerate() {
+            if index % 2 == 1 {
+                let bounds = Bounds {
+                    origin: gpui::point(ScaledPixels(index as f32 * 20.3), ScaledPixels(4.4)),
+                    size: size(ScaledPixels(16.96), ScaledPixels(16.96)),
+                };
+                scene.insert_primitive(gpui::MonochromeSprite {
+                    order: 0,
+                    pad: 0,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    color: gpui::white(),
+                    tile,
+                    transformation: gpui::TransformationMatrix::unit(),
+                });
+            }
+        }
+        scene.finish();
+
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(200), DevicePixels(30)))?;
+        for image::Rgba([red, _, _, _]) in image.pixels() {
+            assert_eq!(*red, 0);
+        }
+        Ok(())
     }
 }
