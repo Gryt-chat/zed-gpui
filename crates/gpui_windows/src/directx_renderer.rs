@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
 // Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: a resize commits the composition tree so DWM previews take the new size.
 // Changed by Gryt-chat in 2026: backdrop glass, ported from glass-effect-webgpu.
 use std::{
     slice,
@@ -612,6 +613,11 @@ impl DirectXRenderer {
                 )
                 .context("Failed to resize swap chain")?;
         }
+        // DWM's taskbar and Alt-Tab previews keep the old swap chain size until it is set again and committed.
+        if let Some(comp) = &self.direct_composition {
+            unsafe { comp.comp_visual.SetContent(&resources.swap_chain) }.log_err();
+        }
+        self.composition_dirty = true;
 
         resources.recreate_resources(devices, width, height)?;
 
