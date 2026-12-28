@@ -1,5 +1,6 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay, its hole rounded).
 // Changed by Gryt-chat in 2026: backdrop blurs run at a smaller mip of the frame when their radius is large.
+// Changed by Gryt-chat in 2026: the last presented frame can be read back for the taskbar thumbnail.
 // Changed by Gryt-chat in 2026: backdrop glass, ported from glass-effect-webgpu.
 use std::{
     slice,
@@ -521,19 +522,41 @@ impl DirectXRenderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.render(scene, background_appearance)?;
-
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let device = &devices.device;
-        let context = &devices.device_context;
         let resources = self.resources.as_ref().context("resources missing")?;
         let render_target = resources
             .render_target
             .as_ref()
             .context("render target missing")?;
+        let frame = self.read_back(render_target)?;
+        let mut pixels = frame.bgra;
+        // The render target is BGRA; image::RgbaImage expects RGBA.
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(frame.width, frame.height, pixels)
+            .context("Failed to build RgbaImage from staging readback")
+    }
 
-        // A CPU-readable copy of the render target.
+    /// The frame most recently presented, without drawing a new one.
+    pub(crate) fn last_frame(&self) -> Result<crate::iconic::Frame> {
+        anyhow::ensure!(
+            !self.skip_draws,
+            "no frame while recovering from a lost device"
+        );
+        let resources = self.resources.as_ref().context("resources missing")?;
+        // Flip-model buffers rotate on Present, so the newest presented frame is the last index.
+        let front: ID3D11Texture2D =
+            unsafe { resources.swap_chain.GetBuffer(BUFFER_COUNT as u32 - 1) }?;
+        self.read_back(&front)
+    }
+
+    /// Copies `texture` into a `D3D11_USAGE_STAGING` texture and maps it, giving BGRA rows.
+    fn read_back(&self, texture: &ID3D11Texture2D) -> Result<crate::iconic::Frame> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device = &devices.device;
+        let context = &devices.device_context;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { render_target.GetDesc(&mut desc) };
+        unsafe { texture.GetDesc(&mut desc) };
         let width = desc.Width;
         let height = desc.Height;
         let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -552,7 +575,7 @@ impl DirectXRenderer {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
         let staging = staging.context("creating staging texture")?;
-        unsafe { context.CopyResource(&staging, render_target) };
+        unsafe { context.CopyResource(&staging, texture) };
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
@@ -572,12 +595,11 @@ impl DirectXRenderer {
             }
             context.Unmap(&staging, 0);
         }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
+        Ok(crate::iconic::Frame {
+            width,
+            height,
+            bgra: pixels,
+        })
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {

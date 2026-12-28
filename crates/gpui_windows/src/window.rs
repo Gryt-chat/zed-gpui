@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: DirectComposition windows give DWM their own taskbar thumbnail.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
@@ -75,6 +76,8 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// DWM holds or asked for a thumbnail bitmap, so the next presented frame must invalidate it.
+    pub(crate) iconic_shown: Cell<bool>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -182,6 +185,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            iconic_shown: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -578,6 +582,9 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
+        if dwexstyle.contains(WS_EX_APPWINDOW) && dwexstyle.contains(WS_EX_NOREDIRECTIONBITMAP) {
+            crate::iconic::enable(hwnd);
+        }
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
@@ -1040,11 +1047,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
+        let drawn = self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .is_some();
+        if drawn && self.state.iconic_shown.take() {
+            crate::iconic::invalidate(self.0.hwnd);
+        }
     }
 
     #[cfg(any(feature = "test-support", feature = "render-to-image"))]

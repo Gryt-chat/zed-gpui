@@ -1,4 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay).
+// Changed by Gryt-chat in 2026: the taskbar thumbnail comes from the window's own frame.
 #![cfg(target_os = "windows")]
 
 mod autoscroll;
@@ -13,6 +14,7 @@ mod directx_renderer;
 mod dispatcher;
 mod display;
 mod events;
+mod iconic;
 mod keyboard;
 mod platform;
 mod system_notifications;

@@ -1,3 +1,4 @@
+// Changed by Gryt-chat in 2026: answers DWM's requests for the taskbar thumbnail and peek bitmap.
 use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
 
 use anyhow::Context as _;
@@ -157,6 +158,8 @@ impl WindowsWindowInner {
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
+            WM_DWMSENDICONICTHUMBNAIL => self.handle_iconic_thumbnail(handle, lparam),
+            WM_DWMSENDICONICLIVEPREVIEWBITMAP => self.handle_iconic_live_preview(handle),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -1385,6 +1388,36 @@ impl WindowsWindowInner {
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
         Some(0)
+    }
+
+    fn handle_iconic_thumbnail(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        // DWM packs the largest thumbnail it will show as width in the high word, height in the low.
+        let (max_width, max_height) = (lparam.hiword() as u32, lparam.loword() as u32);
+        let frame = self.iconic_frame()?;
+        crate::iconic::send_thumbnail(handle, &frame, max_width, max_height).log_err();
+        Some(0)
+    }
+
+    fn handle_iconic_live_preview(&self, handle: HWND) -> Option<isize> {
+        let frame = self.iconic_frame()?;
+        crate::iconic::send_live_preview(handle, &frame).log_err();
+        Some(0)
+    }
+
+    fn iconic_frame(&self) -> Option<crate::iconic::Frame> {
+        // Even when this read fails, the next frame invalidates the bitmaps so DWM asks again.
+        self.state.iconic_shown.set(true);
+        let mut frame = self
+            .state
+            .renderer
+            .try_borrow()
+            .ok()?
+            .last_frame()
+            .log_err()?;
+        if self.state.background_appearance.get() == WindowBackgroundAppearance::Opaque {
+            frame.make_opaque();
+        }
+        Some(frame)
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
