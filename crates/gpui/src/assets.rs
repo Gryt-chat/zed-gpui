@@ -32,6 +32,34 @@ impl AssetSource for () {
     }
 }
 
+// Added by Gryt-chat: two threads that make the halved copies.
+mod halving {
+    use std::sync::{Arc, OnceLock, mpsc};
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    pub fn run(job: Job) {
+        static JOBS: OnceLock<parking_lot::Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+        let jobs = JOBS.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            let rx = Arc::new(parking_lot::Mutex::new(rx));
+            for i in 0..2 {
+                let rx = rx.clone();
+                let _ = std::thread::Builder::new().name(format!("mip-{i}")).spawn(move || {
+                    loop {
+                        let Ok(job) = rx.lock().recv() else { break };
+                        job();
+                    }
+                });
+            }
+            parking_lot::Mutex::new(tx)
+        });
+        if let Err(mpsc::SendError(job)) = jobs.lock().send(job) {
+            job();
+        }
+    }
+}
+
 /// A unique identifier for the image cache
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ImageId(pub usize);
@@ -51,6 +79,7 @@ pub struct RenderImage {
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
     mips: parking_lot::Mutex<Vec<(usize, u32, Arc<RenderImage>)>>,
+    asked: parking_lot::Mutex<Vec<(usize, u32)>>,
 }
 
 impl PartialEq for RenderImage {
@@ -71,19 +100,22 @@ impl RenderImage {
             scale_factor: 1.0,
             data: data.into(),
             mips: Default::default(),
+            asked: Default::default(),
         }
     }
 
     /// The frame halved `level` times with a tent filter, for drawing well below full size
     /// without the aliasing of sampling a large texture once per pixel.
     pub fn mip(&self, frame_index: usize, level: u32) -> Option<Arc<RenderImage>> {
-        let mut mips = self.mips.lock();
-        if let Some((_, _, m)) = mips.iter().find(|(f, l, _)| *f == frame_index && *l == level) {
-            return Some(m.clone());
-        }
-        let below = match level {
-            0 | 1 => None,
-            _ => mips.iter().find(|(f, l, _)| *f == frame_index && *l == level - 1).map(|(_, _, m)| m.clone()),
+        let below = {
+            let mips = self.mips.lock();
+            if let Some((_, _, m)) = mips.iter().find(|(f, l, _)| *f == frame_index && *l == level) {
+                return Some(m.clone());
+            }
+            match level {
+                0 | 1 => None,
+                _ => mips.iter().find(|(f, l, _)| *f == frame_index && *l == level - 1).map(|(_, _, m)| m.clone()),
+            }
         };
         let source = match &below {
             Some(m) => m.data.first()?.buffer(),
@@ -113,8 +145,30 @@ impl RenderImage {
         let mut m = RenderImage::new([Frame::new(out)]);
         m.scale_factor = self.scale_factor;
         let m = Arc::new(m);
+        let mut mips = self.mips.lock();
+        if let Some((_, _, done)) = mips.iter().find(|(f, l, _)| *f == frame_index && *l == level) {
+            return Some(done.clone());
+        }
         mips.push((frame_index, level, m.clone()));
         Some(m)
+    }
+
+    // Added by Gryt-chat: halving a large picture takes tens of milliseconds, so it's done on
+    // a worker. `None` until the copy is ready.
+    #[doc(hidden)]
+    pub fn mip_ready(self: &Arc<Self>, frame_index: usize, level: u32) -> Option<Arc<RenderImage>> {
+        if let Some((_, _, m)) = self.mips.lock().iter().find(|(f, l, _)| *f == frame_index && *l == level) {
+            return Some(m.clone());
+        }
+        let mut asked = self.asked.lock();
+        if !asked.contains(&(frame_index, level)) {
+            asked.push((frame_index, level));
+            let image = self.clone();
+            halving::run(Box::new(move || {
+                image.mip(frame_index, level);
+            }));
+        }
+        None
     }
 
     pub(crate) fn mips(&self) -> Vec<Arc<RenderImage>> {
@@ -182,6 +236,21 @@ mod tests {
         assert_eq!(image.render_size(0), Size::default());
         assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
         let _ = format!("{image:?}");
+    }
+
+    #[test]
+    fn a_halved_copy_is_made_on_a_worker() {
+        let image = Arc::new(RenderImage::new([Frame::new(image::RgbaImage::new(64, 64))]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mip = loop {
+            if let Some(mip) = image.mip_ready(0, 3) {
+                break mip;
+            }
+            assert!(std::time::Instant::now() < deadline, "the copy never came back");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(mip.size(0), size(DevicePixels(8), DevicePixels(8)));
+        assert!(Arc::ptr_eq(&mip, &image.mip_ready(0, 3).expect("kept")));
     }
 
     #[test]

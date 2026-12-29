@@ -5453,9 +5453,12 @@ impl Window {
             level += 1;
         }
         if level > 0 {
-            if let Some(mip) = data.mip(frame_index, level) {
-                return self.paint_image(bounds, image_bounds, corner_radii, mip, 0, grayscale);
-            }
+            // Changed by Gryt-chat: a picture is left out until its halved copy is ready.
+            let Some(mip) = data.mip_ready(frame_index, level) else {
+                self.request_animation_frame();
+                return Ok(());
+            };
+            return self.paint_image(bounds, image_bounds, corner_radii, mip, 0, grayscale);
         }
 
         let params = RenderImageParams {
