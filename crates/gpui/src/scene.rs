@@ -210,7 +210,9 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-        let order = self.primitive_bounds.insert(bounds);
+        // Ordered against scaled primitives, so the layer is scaled too; replay scales the stored one again.
+        let scaled = self.element_scale.as_ref().map_or(bounds, |scale| scale.bounds(bounds));
+        let order = self.primitive_bounds.insert(scaled);
         self.layer_stack.push(order);
         self.paint_operations
             .push(PaintOperation::StartLayer(bounds));
@@ -1201,6 +1203,26 @@ mod element_scale_tests {
         next.replay(0..first.paint_operations.len(), &first);
         assert_eq!(next.quads[0].bounds.origin, point(px(40.0), px(80.0)));
         assert_eq!(next.quads[0].bounds.size, size(px(200.0), px(100.0)));
+    }
+
+    #[test]
+    fn a_scaled_layer_draws_over_what_it_covers() {
+        let square = Bounds {
+            origin: point(px(200.0), px(200.0)),
+            size: size(px(100.0), px(100.0)),
+        };
+        let quad = Quad {
+            bounds: square,
+            content_mask: ContentMask { bounds: window() },
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.element_scale = Some(about(0.5, point(px(0.0), px(0.0)), window()));
+        scene.insert_primitive(quad.clone());
+        scene.push_layer(square);
+        scene.insert_primitive(quad);
+        scene.pop_layer();
+        assert!(scene.quads[1].order > scene.quads[0].order);
     }
 
     #[test]
