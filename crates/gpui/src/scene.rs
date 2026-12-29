@@ -1,5 +1,5 @@
 // Changed by Gryt-chat in 2026 for video: Windows surfaces (a shared texture or an underlay) and macOS underlays.
-// Changed by Gryt-chat in 2026: element scale, applied as primitives are inserted.
+// Changed by Gryt-chat in 2026: element scale, applied as primitives are inserted and again on replay.
 // Changed by Gryt-chat in 2026: backdrop glass.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
@@ -223,6 +223,8 @@ impl Scene {
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
+        // Replay inserts these again under the scale in effect then, so they're kept unscaled.
+        let unscaled = self.element_scale.is_some().then(|| primitive.clone());
         if let Some(scale) = &self.element_scale {
             scale.apply(&mut primitive);
         }
@@ -231,6 +233,10 @@ impl Scene {
             .intersect(&primitive.content_mask().bounds);
 
         if clipped_bounds.is_empty() {
+            if let Some(unscaled) = unscaled {
+                self.paint_operations
+                    .push(PaintOperation::Primitive(unscaled));
+            }
             return;
         }
 
@@ -279,7 +285,7 @@ impl Scene {
             }
         }
         self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+            .push(PaintOperation::Primitive(unscaled.unwrap_or(primitive)));
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
@@ -1175,6 +1181,26 @@ mod element_scale_tests {
             origin: point(px(0.0), px(0.0)),
             size: size(px(1000.0), px(800.0)),
         }
+    }
+
+    #[test]
+    fn a_replay_under_a_new_scale_scales_once() {
+        let quad = Quad {
+            bounds: Bounds {
+                origin: point(px(20.0), px(40.0)),
+                size: size(px(100.0), px(50.0)),
+            },
+            content_mask: ContentMask { bounds: window() },
+            ..Default::default()
+        };
+        let mut first = Scene::default();
+        first.element_scale = Some(about(0.5, point(px(0.0), px(0.0)), window()));
+        first.insert_primitive(quad);
+        let mut next = Scene::default();
+        next.element_scale = Some(about(2.0, point(px(0.0), px(0.0)), window()));
+        next.replay(0..first.paint_operations.len(), &first);
+        assert_eq!(next.quads[0].bounds.origin, point(px(40.0), px(80.0)));
+        assert_eq!(next.quads[0].bounds.size, size(px(200.0), px(100.0)));
     }
 
     #[test]
