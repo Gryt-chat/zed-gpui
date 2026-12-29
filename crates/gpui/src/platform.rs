@@ -1580,6 +1580,15 @@ pub trait PlatformTextSystem: Send + Sync {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
+    // Added by Gryt-chat: `None` means the emoji is being drawn elsewhere; paint it on a later frame.
+    #[doc(hidden)]
+    fn rasterize_emoji(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
+        self.rasterize_glyph(params, raster_bounds).map(Some)
+    }
     /// Layout a line of text with the given font runs.
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
     /// Returns the recommended text rendering mode for the given font and size.

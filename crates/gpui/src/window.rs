@@ -5321,10 +5321,14 @@ impl Window {
             let tile = self
                 .sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+                    let drawn = self.text_system().rasterize_emoji(&params)?;
+                    Ok(drawn.map(|(size, bytes)| (size, Cow::Owned(bytes))))
+                })?;
+            // Changed by Gryt-chat: an emoji still being drawn is left out of this frame.
+            let Some(tile) = tile else {
+                self.request_animation_frame();
+                return Ok(());
+            };
 
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),

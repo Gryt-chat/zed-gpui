@@ -550,6 +550,15 @@ impl TextSystem {
             .rasterize_glyph(params, raster_bounds)
     }
 
+    pub(crate) fn rasterize_emoji(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
+        let raster_bounds = self.raster_bounds(params)?;
+        self.platform_text_system
+            .rasterize_emoji(params, raster_bounds)
+    }
+
     /// Returns the dilation level to use for a glyph painted in the given color.
     pub(crate) fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
         self.platform_text_system.glyph_dilation_for_color(color)

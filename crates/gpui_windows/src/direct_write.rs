@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
@@ -36,6 +37,7 @@ struct FontInfo {
 pub(crate) struct DirectWriteTextSystem {
     components: DirectWriteComponents,
     state: RwLock<DirectWriteState>,
+    emoji: Arc<EmojiWorkers>,
 }
 
 struct DirectWriteComponents {
@@ -117,6 +119,7 @@ impl DirectWriteTextSystem {
                 font_info_cache: HashMap::default(),
                 layout_line_scratch: Vec::new(),
             }),
+            emoji: EmojiWorkers::new(),
         })
     }
 }
@@ -172,6 +175,54 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         self.state
             .read()
             .rasterize_glyph(&self.components, params, raster_bounds)
+    }
+
+    fn rasterize_emoji(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> anyhow::Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
+        let empty = raster_bounds.size.width.0 == 0 || raster_bounds.size.height.0 == 0;
+        if empty || self.components.factory.cast::<IDWriteFactory8>().is_err() {
+            return self.rasterize_glyph(params, raster_bounds).map(Some);
+        }
+        let mut done = self.emoji.done.lock();
+        match done.get(params) {
+            Some(None) => return Ok(None),
+            Some(Some(_)) => {
+                let drawn = done.remove(params).flatten();
+                drop(done);
+                return match drawn {
+                    Some(Ok(bytes)) => Ok(Some((raster_bounds.size, bytes))),
+                    _ => self
+                        .state
+                        .read()
+                        .rasterize_flat_emoji(&self.components, params, raster_bounds)
+                        .map(|bytes| Some((raster_bounds.size, bytes))),
+                };
+            }
+            None => {}
+        }
+        let Some(face) = self
+            .state
+            .read()
+            .fonts
+            .get(params.font_id.0)
+            .map(|font| font.font_face.clone())
+        else {
+            return Err(anyhow::anyhow!("no font {:?}", params.font_id));
+        };
+        let job = EmojiJob {
+            params: params.clone(),
+            bounds: raster_bounds,
+            face,
+        };
+        if !self.emoji.send(job, &self.components.factory) {
+            drop(done);
+            return self.rasterize_glyph(params, raster_bounds).map(Some);
+        }
+        done.insert(params.clone(), None);
+        Ok(None)
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
@@ -634,25 +685,7 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         f: impl FnOnce(&DWRITE_GLYPH_RUN, Vector2) -> R,
     ) -> R {
-        let font = &self.fonts[params.font_id.0];
-        let glyph_id = [params.glyph_id.0 as u16];
-        let advance = [0.0];
-        let offset = [DWRITE_GLYPH_OFFSET::default()];
-        let glyph_run = DWRITE_GLYPH_RUN {
-            fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&***font.font_face) })),
-            fontEmSize: params.font_size.as_f32() * params.scale_factor,
-            glyphCount: 1,
-            glyphIndices: glyph_id.as_ptr(),
-            glyphAdvances: advance.as_ptr(),
-            glyphOffsets: offset.as_ptr(),
-            isSideways: BOOL(0),
-            bidiLevel: 0,
-        };
-        let baseline_origin = Vector2::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
-            params.subpixel_variant.y as f32 / gpui::SUBPIXEL_VARIANTS_Y as f32,
-        );
-        f(&glyph_run, baseline_origin)
+        glyph_run(&self.fonts[params.font_id.0].font_face, params, f)
     }
 
     fn rendering_mode(
@@ -834,20 +867,30 @@ impl DirectWriteState {
         let bitmap_data = if params.is_emoji {
             if let Ok(painted) = self.rasterize_paint(components, params, glyph_bounds) {
                 painted
-            } else if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
-                color
             } else {
-                let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
-                monochrome
-                    .into_iter()
-                    .flat_map(|pixel| [0, 0, 0, pixel])
-                    .collect::<Vec<_>>()
+                self.rasterize_flat_emoji(components, params, glyph_bounds)?
             }
         } else {
             self.rasterize_monochrome(components, params, glyph_bounds)?
         };
 
         Ok((glyph_bounds.size, bitmap_data))
+    }
+
+    fn rasterize_flat_emoji(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+    ) -> Result<Vec<u8>> {
+        if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
+            return Ok(color);
+        }
+        let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
+        Ok(monochrome
+            .into_iter()
+            .flat_map(|pixel| [0, 0, 0, pixel])
+            .collect())
     }
 
     fn rasterize_monochrome(
@@ -972,108 +1015,9 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
-        use windows::Win32::Graphics::Direct2D::Common::{
-            D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
-        };
-        use windows::Win32::Graphics::Direct2D::{
-            D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DeviceContext7,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-        use windows::Win32::Graphics::Imaging::{
-            GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
-        };
-
-        let factory: IDWriteFactory8 = components.factory.cast()?;
-        let (d2d, wic) = painters().context("no Direct2D or WIC factory on this thread")?;
-        let (width, height) = (
-            glyph_bounds.size.width.0 as u32,
-            glyph_bounds.size.height.0 as u32,
-        );
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        unsafe {
-            let bitmap = wic.CreateBitmap(
-                width,
-                height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapCacheOnLoad,
-            )?;
-            let properties = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let context: ID2D1DeviceContext7 =
-                d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)?.cast()?;
-            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let black = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-            let brush = context.CreateSolidColorBrush(&black, None)?;
-            let painted = self.with_glyph_run(params, |glyph_run, origin| -> Result<bool> {
-                let origin = Vector2::new(
-                    origin.X - glyph_bounds.origin.x.0 as f32,
-                    origin.Y - glyph_bounds.origin.y.0 as f32,
-                );
-                let runs = match factory.TranslateColorGlyphRun(
-                    origin,
-                    glyph_run,
-                    None,
-                    DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE,
-                    DWRITE_PAINT_FEATURE_LEVEL_COLR_V1,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                    None,
-                    0,
-                ) {
-                    Ok(runs) => runs,
-                    Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(false),
-                    Err(error) => return Err(error.into()),
-                };
-                context.BeginDraw();
-                context.Clear(Some(&D2D1_COLOR_F::default()));
-                let mut painted = false;
-                while runs.MoveNext()?.as_bool() {
-                    let run = &*runs.GetCurrentRun()?;
-                    let at = Vector2::new(run.Base.baselineOriginX, run.Base.baselineOriginY);
-                    if (run.glyphImageFormat & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE).0 != 0 {
-                        context.DrawPaintGlyphRun(
-                            at,
-                            &run.Base.glyphRun,
-                            &brush,
-                            0,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                        painted = true;
-                    } else {
-                        context.DrawGlyphRun(
-                            at,
-                            &run.Base.glyphRun,
-                            None,
-                            &brush,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-                context.EndDraw(None, None)?;
-                Ok(painted)
-            })?;
-            anyhow::ensure!(painted, "the glyph has no COLRv1 paint");
-            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
-        }
-        for pixel in pixels.chunks_exact_mut(4) {
-            let alpha = pixel[3] as u32;
-            for channel in &mut pixel[..3] {
-                *channel = if alpha == 0 {
-                    0
-                } else {
-                    ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8
-                };
-            }
-        }
-        Ok(pixels)
+        let painters = painters().context("no Direct2D or WIC factory on this thread")?;
+        let face = &self.fonts[params.font_id.0].font_face;
+        paint_colr(&components.factory, &painters, face, params, glyph_bounds)
     }
 
     fn get_typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -1250,6 +1194,213 @@ impl ColorGlyphBitmap {
             pixel[3] = to_unorm8(pixel_alpha);
         }
         bytes
+    }
+}
+
+fn glyph_run<R>(
+    face: &IDWriteFontFace3,
+    params: &RenderGlyphParams,
+    f: impl FnOnce(&DWRITE_GLYPH_RUN, Vector2) -> R,
+) -> R {
+    let glyph_id = [params.glyph_id.0 as u16];
+    let advance = [0.0];
+    let offset = [DWRITE_GLYPH_OFFSET::default()];
+    let glyph_run = DWRITE_GLYPH_RUN {
+        fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&****face) })),
+        fontEmSize: params.font_size.as_f32() * params.scale_factor,
+        glyphCount: 1,
+        glyphIndices: glyph_id.as_ptr(),
+        glyphAdvances: advance.as_ptr(),
+        glyphOffsets: offset.as_ptr(),
+        isSideways: BOOL(0),
+        bidiLevel: 0,
+    };
+    let baseline_origin = Vector2::new(
+        params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+        params.subpixel_variant.y as f32 / gpui::SUBPIXEL_VARIANTS_Y as f32,
+    );
+    f(&glyph_run, baseline_origin)
+}
+
+/// COLRv1 glyphs, which is where Segoe UI Emoji keeps its gradients, drawn by Direct2D.
+/// Windows 10 has no `IDWriteFactory8`, so it fails here and falls back to the flat layers.
+fn paint_colr(
+    factory: &IDWriteFactory5,
+    (d2d, wic): &Painters,
+    face: &IDWriteFontFace3,
+    params: &RenderGlyphParams,
+    glyph_bounds: Bounds<DevicePixels>,
+) -> Result<Vec<u8>> {
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DeviceContext7,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Imaging::{
+        GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
+    };
+
+    let factory: IDWriteFactory8 = factory.cast()?;
+    let (width, height) = (
+        glyph_bounds.size.width.0 as u32,
+        glyph_bounds.size.height.0 as u32,
+    );
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    unsafe {
+        let bitmap = wic.CreateBitmap(
+            width,
+            height,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapCacheOnLoad,
+        )?;
+        let properties = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let context: ID2D1DeviceContext7 =
+            d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)?.cast()?;
+        context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let black = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let brush = context.CreateSolidColorBrush(&black, None)?;
+        let painted = glyph_run(face, params, |glyph_run, origin| -> Result<bool> {
+            let origin = Vector2::new(
+                origin.X - glyph_bounds.origin.x.0 as f32,
+                origin.Y - glyph_bounds.origin.y.0 as f32,
+            );
+            let runs = match factory.TranslateColorGlyphRun(
+                origin,
+                glyph_run,
+                None,
+                DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE,
+                DWRITE_PAINT_FEATURE_LEVEL_COLR_V1,
+                DWRITE_MEASURING_MODE_NATURAL,
+                None,
+                0,
+            ) {
+                Ok(runs) => runs,
+                Err(error) if error.code() == DWRITE_E_NOCOLOR => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            context.BeginDraw();
+            context.Clear(Some(&D2D1_COLOR_F::default()));
+            let mut painted = false;
+            while runs.MoveNext()?.as_bool() {
+                let run = &*runs.GetCurrentRun()?;
+                let at = Vector2::new(run.Base.baselineOriginX, run.Base.baselineOriginY);
+                if (run.glyphImageFormat & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE).0 != 0 {
+                    context.DrawPaintGlyphRun(
+                        at,
+                        &run.Base.glyphRun,
+                        &brush,
+                        0,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    painted = true;
+                } else {
+                    context.DrawGlyphRun(
+                        at,
+                        &run.Base.glyphRun,
+                        None,
+                        &brush,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+            context.EndDraw(None, None)?;
+            Ok(painted)
+        })?;
+        anyhow::ensure!(painted, "the glyph has no COLRv1 paint");
+        bitmap.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+    }
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = pixel[3] as u32;
+        for channel in &mut pixel[..3] {
+            *channel = if alpha == 0 {
+                0
+            } else {
+                ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8
+            };
+        }
+    }
+    Ok(pixels)
+}
+
+// Added by Gryt-chat: Direct2D takes about 2 ms per COLRv1 emoji, too long for a frame,
+// so they're drawn on worker threads and painted on the frame after they're ready.
+struct EmojiWorkers {
+    done: parking_lot::Mutex<HashMap<RenderGlyphParams, Option<Result<Vec<u8>>>>>,
+    jobs: parking_lot::Mutex<Option<std::sync::mpsc::Sender<EmojiJob>>>,
+}
+
+struct EmojiJob {
+    params: RenderGlyphParams,
+    bounds: Bounds<DevicePixels>,
+    face: IDWriteFontFace3,
+}
+
+const EMOJI_WORKERS: usize = 3;
+
+impl EmojiWorkers {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Default::default(),
+            jobs: Default::default(),
+        })
+    }
+
+    fn send(self: &Arc<Self>, job: EmojiJob, factory: &IDWriteFactory5) -> bool {
+        let mut jobs = self.jobs.lock();
+        if jobs.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel::<EmojiJob>();
+            let receiver = Arc::new(parking_lot::Mutex::new(receiver));
+            for n in 0..EMOJI_WORKERS {
+                let (receiver, factory, workers) =
+                    (receiver.clone(), factory.clone(), Arc::downgrade(self));
+                let spawned = std::thread::Builder::new()
+                    .name(format!("emoji-{n}"))
+                    .spawn(move || emoji_worker(&receiver, &factory, &workers));
+                if spawned.is_err() {
+                    return false;
+                }
+            }
+            *jobs = Some(sender);
+        }
+        jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+}
+
+fn emoji_worker(
+    receiver: &parking_lot::Mutex<std::sync::mpsc::Receiver<EmojiJob>>,
+    factory: &IDWriteFactory5,
+    workers: &std::sync::Weak<EmojiWorkers>,
+) {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let painters = create_painters();
+    loop {
+        let Ok(job) = receiver.lock().recv() else { break };
+        let drawn = match &painters {
+            Some(painters) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                paint_colr(factory, painters, &job.face, &job.params, job.bounds)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("drawing the emoji panicked"))),
+            None => Err(anyhow::anyhow!("no Direct2D or WIC factory")),
+        };
+        let Some(workers) = workers.upgrade() else { break };
+        workers.done.lock().insert(job.params, Some(drawn));
+    }
+    drop(painters);
+    if com {
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -2187,6 +2338,43 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_emoji_is_drawn_elsewhere_and_ready_on_a_later_call() -> Result<()> {
+        use gpui::{RenderGlyphParams, point};
+        let text = DirectWriteTextSystem::new()?;
+        let font_id = text.font_id(&Font {
+            family: "Segoe UI Emoji".into(),
+            ..Default::default()
+        })?;
+        let glyph_id = text.glyph_for_char(font_id, '\u{1f60a}').ok_or_else(|| anyhow::anyhow!("no smiley"))?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(32.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = text.glyph_raster_bounds(&params)?;
+        let first = text.rasterize_emoji(&params, bounds)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (size, pixels) = match first {
+            Some(drawn) => drawn,
+            None => loop {
+                if let Some(drawn) = text.rasterize_emoji(&params, bounds)? {
+                    break drawn;
+                }
+                anyhow::ensure!(std::time::Instant::now() < deadline, "the emoji never came back");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            },
+        };
+        assert_eq!(size, bounds.size);
+        assert!(pixels.chunks_exact(4).any(|p| p[3] != 0 && (p[0] != p[2] || p[1] != p[2])));
         Ok(())
     }
 
