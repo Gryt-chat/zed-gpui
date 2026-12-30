@@ -1,4 +1,4 @@
-// Changed by Gryt-chat in 2026: `RenderImage::mip`, halved copies for drawing small, in premultiplied alpha.
+// Changed by Gryt-chat in 2026: `RenderImage::mip`, halved copies for drawing small, in premultiplied alpha, and `halved_when_drawn`.
 use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
@@ -80,6 +80,7 @@ pub struct RenderImage {
     data: SmallVec<[Frame; 1]>,
     mips: parking_lot::Mutex<Vec<(usize, u32, Arc<RenderImage>)>>,
     asked: parking_lot::Mutex<Vec<(usize, u32)>>,
+    halve_now: bool,
 }
 
 impl PartialEq for RenderImage {
@@ -101,7 +102,19 @@ impl RenderImage {
             data: data.into(),
             mips: Default::default(),
             asked: Default::default(),
+            halve_now: false,
         }
+    }
+
+    // Added by Gryt-chat: a video frame is replaced before a worker could halve it, so it never showed.
+    /// Make the halved copy on the frame that first draws this image small, rather than on a worker.
+    pub fn halved_when_drawn(mut self) -> Self {
+        self.halve_now = true;
+        self
+    }
+
+    pub(crate) fn halves_when_drawn(&self) -> bool {
+        self.halve_now
     }
 
     /// The frame halved `level` times with a tent filter, for drawing well below full size
