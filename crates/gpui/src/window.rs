@@ -5453,9 +5453,16 @@ impl Window {
             level += 1;
         }
         if level > 0 {
-            // Changed by Gryt-chat: a picture is left out until its halved copy is ready.
-            let Some(mip) = data.mip_ready(frame_index, level) else {
-                self.request_animation_frame();
+            // Changed by Gryt-chat: a picture is left out until its halved copy is ready, unless it halves on the frame.
+            let mip = if data.halves_when_drawn() {
+                data.mip(frame_index, level)
+            } else {
+                data.mip_ready(frame_index, level)
+            };
+            let Some(mip) = mip else {
+                if !data.halves_when_drawn() {
+                    self.request_animation_frame();
+                }
                 return Ok(());
             };
             return self.paint_image(bounds, image_bounds, corner_radii, mip, 0, grayscale);
